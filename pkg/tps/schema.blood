@@ -1,0 +1,43 @@
+namespace marrow.tps
+
+pub const TPS_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS andon_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_task TEXT NOT NULL,
+    pulled_by TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'high',
+    reason TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    resolution TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS rca_records (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'high',
+    status TEXT NOT NULL DEFAULT 'open',
+    whys_json TEXT NOT NULL DEFAULT '[]',
+    fishbone_json TEXT NOT NULL DEFAULT '[]',
+    countermeasures_json TEXT NOT NULL DEFAULT '[]',
+    linked_mistakes_json TEXT NOT NULL DEFAULT '[]',
+    verify_metric TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS five_s_audits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    score INTEGER NOT NULL,
+    seiri_score INTEGER NOT NULL,
+    seiton_score INTEGER NOT NULL,
+    seiso_score INTEGER NOT NULL,
+    seiketsu_score INTEGER NOT NULL,
+    shitsuke_score INTEGER NOT NULL,
+    passed INTEGER NOT NULL,
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    audited_at TEXT NOT NULL
+);
+"""

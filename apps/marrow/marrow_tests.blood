@@ -1,0 +1,32 @@
+namespace marrow.app
+
+test "parse_config reads site settings, plugin list, and TPS guardrails" {
+    let raw = """
+[site]
+title = "Mayil Docs"
+version = "0.2.0"
+docs_dir = "content"
+
+[plugins]
+enabled = ["collab"]
+
+[plugins.tps]
+wip_limit_per_agent = 1
+poka_yoke_threshold = 2
+five_s_min_score = 90
+"""
+    let cfg = parse_config(raw)
+    assert cfg.title == "Mayil Docs"
+    assert cfg.version == "0.2.0"
+    assert cfg.docs_dir == "content"
+    assert has_plugin(cfg, "collab")
+    assert !has_plugin(cfg, "tps")
+    assert cfg.tps.wip_limit_per_agent == 1
+    assert cfg.tps.poka_yoke_threshold == 2
+    assert cfg.tps.five_s_min_score == 90
+}
+
+test "file_to_slug strips folder and extension" {
+    assert file_to_slug("docs/getting-started.mdx") == "getting-started"
+    assert file_to_slug("docs/Index.md") == "index"
+}

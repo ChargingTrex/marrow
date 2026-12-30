@@ -1,0 +1,193 @@
+namespace marrow.mdx
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn parse_fn_params(sig_line: str) -> (i64, Vec<u64>) {
+    let open_hit = try sig_line.find("(")
+    let .Ok(op) = open_hit else { return (-1, []) }
+    let depth: u64 = 0
+    let close_at: u64 = 0
+    let found = false
+    let i = op
+    let n = sig_line.len()
+    while i < n {
+        let b = sig_line.byte(i)
+        if b == '(' { depth += 1 } else if b == ')' {
+            if depth <= 1 { close_at = i; found = true; break }
+            depth -= 1
+        }
+        i += 1
+    }
+    if !found { return (-1, []) }
+    let inner_v: view str = sig_line[op + 1..close_at]
+    let inner = inner_v.to_owned().trim()
+    if inner.is_empty() { return (0, []) }
+    let count: i64 = 0
+    let mut_params: Vec<u64> = []
+    let pdepth: u64 = 0
+    let seg_start: u64 = 0
+    let j: u64 = 0
+    while j <= inner.len() {
+        let at_end = j == inner.len()
+        let is_comma = if at_end { true } else {
+            let c = inner.byte(j)
+            if c == '<' || c == '(' || c == '[' { pdepth += 1; false }
+            else if c == '>' || c == ')' || c == ']' { if pdepth > 0 { pdepth -= 1 }; false }
+            else { c == ',' && pdepth == 0 }
+        }
+        if is_comma {
+            let sv: view str = inner[seg_start..j]
+            let param = sv.to_owned().trim()
+            if !param.is_empty() {
+                if param.starts_with("mut ") {
+                    mut_params.push(count.to_u64())
+                }
+                count += 1
+            }
+            seg_start = j + 1
+        }
+        j += 1
+    }
+    (count, mut_params)
+}
+
+/// Extracts top-level declarations (Blood, Rust, JS/TS, Go, Python) for `<SymbolRef>` verification.
+pub fn extract_symbols(source: str) -> Vec<CodeSymbol> {
+    let out: Vec<CodeSymbol> = []
+    let line_no: u64 = 1
+    for raw in source.split("\n") {
+        let t = raw.trim()
+        if t.is_empty() || t.starts_with("//") || t.starts_with("#") {
+            line_no += 1
+            continue
+        }
+        let is_pub = false
+        let rest = t.clone()
+        if rest.starts_with("pub ") {
+            is_pub = true
+            let rv: view str = rest[4..]
+            rest = rv.to_owned().trim()
+        } else if rest.starts_with("priv ") {
+            let rv: view str = rest[5..]
+            rest = rv.to_owned().trim()
+        } else if rest.starts_with("export ") {
+            is_pub = true
+            let rv: view str = rest[7..]
+            rest = rv.to_owned().trim()
+        }
+        let kind = ""
+        let after = ""
+        if rest.starts_with("fn ") {
+            kind = "fn"
+            let v: view str = rest[3..]; after = v.to_owned()
+        } else if rest.starts_with("function ") {
+            kind = "fn"
+            let v: view str = rest[9..]; after = v.to_owned()
+        } else if rest.starts_with("def ") {
+            kind = "fn"
+            let v: view str = rest[4..]; after = v.to_owned()
+        } else if rest.starts_with("struct ") {
+            kind = "struct"
+            let v: view str = rest[7..]; after = v.to_owned()
+        } else if rest.starts_with("enum ") {
+            kind = "enum"
+            let v: view str = rest[5..]; after = v.to_owned()
+        } else if rest.starts_with("service ") {
+            kind = "service"
+            let v: view str = rest[8..]; after = v.to_owned()
+        } else if rest.starts_with("layer ") {
+            kind = "layer"
+            let v: view str = rest[6..]; after = v.to_owned()
+        } else if rest.starts_with("const ") {
+            kind = "const"
+            let v: view str = rest[6..]; after = v.to_owned()
+        }
+        if !kind.is_empty() {
+            let k: u64 = 0
+            while k < after.len() && is_ident_char(after.byte(k)) { k += 1 }
+            if k > 0 {
+                let nv: view str = after[0..k]
+                let name = nv.to_owned()
+                let pcount: i64 = -1
+                let mparams: Vec<u64> = []
+                if kind == "fn" {
+                    let (pc, mp) = parse_fn_params(rest)
+                    pcount = pc
+                    mparams = mp
+                }
+                out.push(CodeSymbol {
+                    name,
+                    kind,
+                    is_pub,
+                    line: line_no,
+                    param_count: pcount,
+                    mut_params: mparams,
+                    signature: t.clone(),
+                })
+            }
+        }
+        line_no += 1
+    }
+    out
+}
+
+/// Verifies a `<SymbolRef>` binding against the contents of its referenced source file.
+pub fn verify_symbol_ref(sym_ref: SymbolRef, source_text: str) -> SymbolCheckResult {
+    let syms = extract_symbols(source_text)
+    for s in move syms {
+        if s.name == sym_ref.symbol {
+            if sym_ref.expected_params >= 0 && s.param_count >= 0 && s.param_count != sym_ref.expected_params {
+                return SymbolCheckResult {
+                    ok: false,
+                    code: "SYMBOL_DRIFT",
+                    message: "Symbol '${sym_ref.symbol}' in ${sym_ref.file} has ${s.param_count} params, doc expects ${sym_ref.expected_params}",
+                    signature: s.signature,
+                    line: s.line,
+                }
+            }
+            return SymbolCheckResult {
+                ok: true,
+                code: "OK",
+                message: "verified at line ${s.line}",
+                signature: s.signature,
+                line: s.line,
+            }
+        }
+    }
+    SymbolCheckResult {
+        ok: false,
+        code: "SYMBOL_NOT_FOUND",
+        message: "Symbol '${sym_ref.symbol}' not found in ${sym_ref.file}",
+        signature: "",
+        line: 0,
+    }
+}
+
+/// Matches a simple path glob (`*` wildcard) against a repo-relative file path.
+pub fn glob_match(pattern: str, path: str) -> bool {
+    let p = pattern.trim()
+    let s = path.trim()
+    if p == "*" || p == "**" || p == s { return true }
+    if p.ends_with("/*") {
+        let pv: view str = p[0..p.len() - 1]
+        return s.starts_with(pv.to_owned())
+    }
+    if p.ends_with("/**") {
+        let pv: view str = p[0..p.len() - 2]
+        return s.starts_with(pv.to_owned())
+    }
+    if p.starts_with("*") {
+        let sv: view str = p[1..]
+        return s.ends_with(sv.to_owned())
+    }
+    if (try p.find("*")) is .Ok(star) {
+        let pref_v: view str = p[0..star]
+        let pref = pref_v.to_owned()
+        let suff_v: view str = p[star + 1..]
+        let suff = suff_v.to_owned()
+        return s.starts_with(pref) && s.ends_with(suff)
+    }
+    false
+}

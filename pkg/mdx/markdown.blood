@@ -1,0 +1,778 @@
+namespace marrow.mdx
+
+priv fn esc(s: str) -> str { html.escape_text(s) }
+priv fn esc_attr(s: str) -> str { html.escape_attr(s) }
+
+/// Parses a fenced code block info string like `blood title="src/main.blood" {2,4-6} showLineNumbers`.
+pub fn parse_fence_meta(info: str) -> CodeFenceMeta {
+    let t = info.trim()
+    if t.is_empty() { return CodeFenceMeta {} }
+    let lang = ""
+    let i: u64 = 0
+    let n = t.len()
+    while i < n && t.byte(i) != ' ' && t.byte(i) != '\t' {
+        lang.push(t[i..i + 1])
+        i += 1
+    }
+    let rest_v: view str = t[i..]
+    let rest = rest_v.to_owned()
+    let title = ""
+    if (try rest.find("title=\"")) is .Ok(tpos) {
+        let qs = tpos + 7
+        if (try rest.find_from("\"", qs)) is .Ok(qend) {
+            let tv: view str = rest[qs..qend]
+            title = tv.to_owned()
+        }
+    }
+    let highlight_lines: Vec<u64> = []
+    if (try rest.find("{")) is .Ok(bpos) {
+        if (try rest.find_from("}", bpos + 1)) is .Ok(bend) {
+            let rv: view str = rest[bpos + 1..bend]
+            for part in rv.to_owned().split(",") {
+                let p = part.trim()
+                if (try p.find("-")) is .Ok(dash) {
+                    let av: view str = p[0..dash]
+                    let a_s = av.to_owned().trim()
+                    let bv: view str = p[dash + 1..]
+                    let b_s = bv.to_owned().trim()
+                    let a = (try std.num.parse_u64(a_s)).ok() ?? 0
+                    let b = (try std.num.parse_u64(b_s)).ok() ?? 0
+                    if a > 0 && b >= a && b - a <= 200 {
+                        for ln in a..=b { highlight_lines.push(ln) }
+                    }
+                } else if (try std.num.parse_u64(p)).ok() is .Some(ln) {
+                    if ln > 0 { highlight_lines.push(ln) }
+                }
+            }
+        }
+    }
+    let show_line_numbers = rest.contains("showLineNumbers")
+    let is_check = rest.contains(" check") || rest.ends_with("check")
+    CodeFenceMeta { lang: std.text.ascii_lower_str(lang), title, show_line_numbers, highlight_lines, is_check }
+}
+
+priv fn is_keyword(lang: str, word: str) -> bool {
+    if lang == "blood" || lang == "rust" {
+        match word {
+            "fn" | "pub" | "priv" | "let" | "mut" | "move" | "if" | "else" | "match" | "for" | "in" | "while" | "loop" | "return" | "break" | "continue" | "struct" | "enum" | "service" | "layer" | "namespace" | "const" | "try" | "catch" | "fail" | "fails" | "needs" | "provide" | "defer" | "true" | "false" | "assert" | "test" | "view" | "is" => true
+            _ => false
+        }
+    } else if lang == "js" || lang == "ts" || lang == "jsx" || lang == "tsx" {
+        match word {
+            "const" | "let" | "var" | "function" | "return" | "if" | "else" | "import" | "export" | "from" | "default" | "true" | "false" | "async" | "await" => true
+            _ => false
+        }
+    } else if lang == "sh" || lang == "bash" || lang == "zsh" {
+        match word {
+            "if" | "then" | "else" | "fi" | "for" | "do" | "done" | "export" | "cd" | "echo" | "true" | "false" => true
+            _ => false
+        }
+    } else {
+        false
+    }
+}
+
+/// Lightweight deterministic build-time syntax highlighter (zero client JS bundle).
+priv fn highlight_line(lang: str, line: str) -> str {
+    if lang.is_empty() || lang == "text" || lang == "plain" {
+        return esc(line)
+    }
+    let t = line.trim()
+    if (lang == "blood" || lang == "rust" || lang == "js" || lang == "ts") && t.starts_with("//") {
+        return "<span class=\"tok-c\">${esc(line)}</span>"
+    }
+    if (lang == "sh" || lang == "bash" || lang == "zsh" || lang == "toml" || lang == "yaml") && t.starts_with("#") {
+        return "<span class=\"tok-c\">${esc(line)}</span>"
+    }
+    let out = ""
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            let s = i
+            i += 1
+            while i < n {
+                if line.byte(i) == '\\' && i + 1 < n { i += 2; continue }
+                if line.byte(i) == q { i += 1; break }
+                i += 1
+            }
+            let sv: view str = line[s..i]
+            out.push("<span class=\"tok-s\">${esc(sv.to_owned())}</span>")
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let s = i
+            while i < n {
+                let c = line.byte(i)
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let wv: view str = line[s..i]
+            let w = wv.to_owned()
+            if is_keyword(lang, w) {
+                out.push("<span class=\"tok-k\">${esc(w)}</span>")
+            } else if w.len() > 0 && w.byte(0) >= 'A' && w.byte(0) <= 'Z' {
+                out.push("<span class=\"tok-t\">${esc(w)}</span>")
+            } else {
+                out.push(esc(w))
+            }
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let s = i
+            while i < n && ((line.byte(i) >= '0' && line.byte(i) <= '9') || line.byte(i) == '.' || line.byte(i) == '_') {
+                i += 1
+            }
+            let nv: view str = line[s..i]
+            out.push("<span class=\"tok-n\">${esc(nv.to_owned())}</span>")
+            continue
+        }
+        let chv: view str = line[i..i + 1]
+        out.push(esc(chv.to_owned()))
+        i += 1
+    }
+    out
+}
+
+priv fn render_code_block(meta: CodeFenceMeta, code: str) -> str {
+    if meta.lang == "mermaid" {
+        return "<div class=\"mw-mermaid\" data-mermaid><div class=\"mw-mermaid-label\">Mermaid Diagram</div><pre class=\"mw-mermaid-src\">${esc(code)}</pre></div>"
+    }
+    let header_html = ""
+    let lang_label = if meta.lang.is_empty() { "text" } else { meta.lang.clone() }
+    let check_badge = if meta.is_check { "<span class=\"mw-code-badge\">checked</span>" } else { "" }
+    let title_span = if meta.title.is_empty() {
+        "<span class=\"mw-code-lang\">${esc(lang_label)}</span>"
+    } else {
+        "<span class=\"mw-code-title\">${esc(meta.title)}</span><span class=\"mw-code-lang\">${esc(lang_label)}</span>"
+    }
+    header_html = "<div class=\"mw-code-head\"><div class=\"mw-code-meta\">$title_span$check_badge</div><button type=\"button\" class=\"mw-copy-btn\" data-copy-code>Copy</button></div>"
+
+    let lines = code.split("\n")
+    let body = ""
+    let idx: u64 = 1
+    for ln in lines {
+        let is_hl = meta.highlight_lines.contains(idx)
+        let cls = if is_hl { "mw-cl mw-cl-hl" } else { "mw-cl" }
+        let gutter = if meta.show_line_numbers { "<span class=\"mw-ln\">$idx</span>" } else { "" }
+        body.push("<span class=\"$cls\">$gutter<span class=\"mw-ct\">${highlight_line(meta.lang, ln)}</span></span>\n")
+        idx += 1
+    }
+    "<div class=\"mw-code-wrap\">$header_html<pre class=\"mw-code\"><code class=\"lang-${esc_attr(lang_label)}\">$body</code></pre></div>"
+}
+
+priv fn render_admonition(kind: str, title: str, inner_html: str) -> str {
+    let k = std.text.ascii_lower_str(kind)
+    let default_title = match k {
+        "tip" => "Tip"
+        "info" => "Info"
+        "warning" | "caution" => "Warning"
+        "danger" => "Danger"
+        "details" => "Details"
+        _ => "Note"
+    }
+    let label = if title.trim().is_empty() { default_title } else { title.trim() }
+    if k == "details" {
+        return "<details class=\"mw-details\"><summary>${esc(label)}</summary><div class=\"mw-details-body\">$inner_html</div></details>"
+    }
+    "<aside class=\"mw-admonition mw-ad-$k\" role=\"note\"><div class=\"mw-ad-title\">${esc(label)}</div><div class=\"mw-ad-body\">$inner_html</div></aside>"
+}
+
+priv fn interpolate_context(src: str, fm: Frontmatter, opts: MdxOptions) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = src.len()
+    let in_fence = false
+    let in_inline = false
+    while i < n {
+        if !in_inline && i + 3 <= n && src[i..i + 3] == "```" {
+            in_fence = !in_fence
+            out.push("```")
+            i += 3
+            continue
+        }
+        if !in_fence && src.byte(i) == '`' {
+            in_inline = !in_inline
+            out.push("`")
+            i += 1
+            continue
+        }
+        if !in_fence && !in_inline && src.byte(i) == '{' {
+            if find_matching_brace(src, i) is .Some(close) {
+                let ev: view str = src[i + 1..close]
+                let expr = ev.to_owned().trim()
+                if expr.starts_with("frontMatter.") {
+                    let kv: view str = expr[12..]
+                    out.push(esc(fm_get(fm, kv.to_owned())))
+                    i = close + 1
+                    continue
+                }
+                if expr == "site.title" || expr == "siteConfig.title" {
+                    out.push(esc(opts.site_title))
+                    i = close + 1
+                    continue
+                }
+                if expr == "site.version" || expr == "siteConfig.version" {
+                    out.push(esc(opts.site_version))
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        out.push(src[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+priv fn apply_partial(body: str, props: Vec<MdxProp>, children: str) -> str {
+    let res = body.replace("{children}", children)
+    for p in props {
+        res = res.replace("{props.${p.name}}", p.value)
+    }
+    res
+}
+
+priv fn find_partial(partials: Vec<PartialDef>, name: str) -> Option<PartialDef> {
+    for p in partials {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn render_component(
+    tag: str,
+    props: Vec<MdxProp>,
+    inner_raw: str,
+    inner_html: str,
+    opts: MdxOptions,
+    mut doc: MdxDoc,
+    line: u64,
+) -> str {
+    if !doc.components_used.contains(tag) {
+        doc.components_used.push(tag.clone())
+    }
+
+    // Check custom user partial first
+    if find_partial(opts.partials, tag) is .Some(partial) {
+        let expanded = apply_partial(partial.body, props, inner_raw)
+        let sub_doc = compile_mdx_inner(expanded, opts, 1)
+        return "<div class=\"mw-partial\" data-partial=\"${esc_attr(tag)}\">${sub_doc.html}</div>"
+    }
+
+    // Core Docusaurus-style MDX components
+    if is_core_component(tag) {
+        match tag {
+            "Tabs" => {
+                let gid = prop_get(props, "groupId")
+                let gattr = if gid.is_empty() { "" } else { " data-group=\"${esc_attr(gid)}\"" }
+                return "<div class=\"mw-tabs\"$gattr><div class=\"mw-tab-bar\" role=\"tablist\"></div><div class=\"mw-tab-panels\">$inner_html</div></div>"
+            }
+            "TabItem" => {
+                let value = prop_get(props, "value")
+                let label = if prop_has(props, "label") { prop_get(props, "label") } else { value.clone() }
+                let is_def = prop_bool(props, "default")
+                let dattr = if is_def { " data-default=\"true\"" } else { "" }
+                return "<div class=\"mw-tab-panel\" data-value=\"${esc_attr(value)}\" data-label=\"${esc_attr(label)}\"$dattr>$inner_html</div>"
+            }
+            "Details" => {
+                let summary = if prop_has(props, "summary") { prop_get(props, "summary") } else { "Details" }
+                let open_attr = if prop_bool(props, "open") { " open" } else { "" }
+                return "<details class=\"mw-details\"$open_attr><summary>${esc(summary)}</summary><div class=\"mw-details-body\">$inner_html</div></details>"
+            }
+            "Steps" => return "<ol class=\"mw-steps\">$inner_html</ol>"
+            "Step" => {
+                let stitle = prop_get(props, "title")
+                let head = if stitle.is_empty() { "" } else { "<h4 class=\"mw-step-title\">${esc(stitle)}</h4>" }
+                return "<li class=\"mw-step\">$head$inner_html</li>"
+            }
+            "CardGrid" => {
+                let cols = prop_get(props, "cols")
+                let cls = if cols == "3" { "mw-card-grid mw-cols-3" } else { "mw-card-grid" }
+                return "<div class=\"$cls\">$inner_html</div>"
+            }
+            "FeatureCard" => {
+                let title = prop_get(props, "title")
+                let href = prop_get(props, "href")
+                let badge = prop_get(props, "badge")
+                let badge_html = if badge.is_empty() { "" } else { "<span class=\"mw-badge\">${esc(badge)}</span>" }
+                if !href.is_empty() {
+                    return "<a class=\"mw-feature-card\" href=\"${esc_attr(href)}\"><div class=\"mw-fc-head\"><strong>${esc(title)}</strong>$badge_html</div><div class=\"mw-fc-body\">$inner_html</div></a>"
+                }
+                return "<div class=\"mw-feature-card\"><div class=\"mw-fc-head\"><strong>${esc(title)}</strong>$badge_html</div><div class=\"mw-fc-body\">$inner_html</div></div>"
+            }
+            "Badge" => {
+                let text = if prop_has(props, "text") { prop_get(props, "text") } else { inner_raw.trim() }
+                let tone = if prop_has(props, "tone") { prop_get(props, "tone") } else { "neutral" }
+                return "<span class=\"mw-badge mw-badge-${esc_attr(tone)}\">${esc(text)}</span>"
+            }
+            "Callout" | "Alert" => {
+                let kind = if prop_has(props, "type") { prop_get(props, "type") } else { "note" }
+                let title = prop_get(props, "title")
+                return render_admonition(kind, title, inner_html)
+            }
+            "CodeGroup" => return "<div class=\"mw-code-group\">$inner_html</div>"
+            "Kbd" => return "<kbd class=\"mw-kbd\">${esc(inner_raw.trim())}</kbd>"
+            "SymbolRef" => {
+                let file = prop_get(props, "file")
+                let symbol = prop_get(props, "symbol")
+                let pcount: i64 = -1
+                if prop_has(props, "params") {
+                    if (try std.num.parse_u64(prop_get(props, "params"))).ok() is .Some(v) {
+                        pcount = v.to_i64()
+                    }
+                }
+                if file.is_empty() || symbol.is_empty() {
+                    doc.diagnostics.push(MdxDiagnostic {
+                        severity: "error",
+                        code: "SYMBOL_REF_PROPS",
+                        message: "<SymbolRef> requires both `file` and `symbol` props",
+                        line,
+                    })
+                } else {
+                    doc.symbol_refs.push(SymbolRef { file: file.clone(), symbol: symbol.clone(), expected_params: pcount, line })
+                }
+                return "<code class=\"mw-symbol-ref\" data-file=\"${esc_attr(file)}\" data-symbol=\"${esc_attr(symbol)}\">${esc(symbol)} <span class=\"mw-sym-file\">${esc(file)}</span></code>"
+            }
+            _ => {}
+        }
+    }
+
+    // Collab Add-on components
+    if is_collab_component(tag) {
+        if !opts.enable_collab {
+            doc.diagnostics.push(MdxDiagnostic {
+                severity: "warning",
+                code: "PLUGIN_DISABLED",
+                message: "<$tag> requires plugin \"collab\" to be enabled in marrow.toml",
+                line,
+            })
+            return "<div class=\"mw-plugin-off\">Plugin <code>collab</code> is disabled for <code>&lt;${esc(tag)}&gt;</code></div>"
+        }
+        match tag {
+            "KanbanBoard" => {
+                let id = prop_get(props, "id")
+                let gmode = prop_get(props, "gateMode")
+                let gbadge = if gmode.is_empty() { "" } else { "<span class=\"mw-badge\">gates: ${esc(gmode)}</span>" }
+                return "<section class=\"mw-kanban-mdx\" data-board=\"${esc_attr(id)}\"><div class=\"mw-panel-head\"><strong>Kanban Board: ${esc(id)}</strong>$gbadge</div><div class=\"mw-kanban-cols\">$inner_html</div></section>"
+            }
+            "Column" => {
+                let title = if prop_has(props, "title") { prop_get(props, "title") } else { prop_get(props, "id") }
+                return "<div class=\"mw-kcol\" data-col=\"${esc_attr(prop_get(props, "id"))}\"><div class=\"mw-kcol-head\">${esc(title)}</div><div class=\"mw-kcol-body\">$inner_html</div></div>"
+            }
+            "Card" => {
+                let id = prop_get(props, "id")
+                let title = prop_get(props, "title")
+                let prio = if prop_has(props, "priority") { prop_get(props, "priority") } else { "medium" }
+                let owner = prop_get(props, "owner")
+                let owner_html = if owner.is_empty() { "" } else { "<span class=\"mw-chip\">${esc(owner)}</span>" }
+                return "<article class=\"mw-kcard mw-prio-${esc_attr(prio)}\" data-card=\"${esc_attr(id)}\"><div class=\"mw-kcard-meta\"><span class=\"mw-id\">${esc(id)}</span>$owner_html</div><div class=\"mw-kcard-title\">${esc(title)}</div><div class=\"mw-kcard-body\">$inner_html</div></article>"
+            }
+            "ChatThread" => {
+                let id = prop_get(props, "id")
+                let quorum = prop_get(props, "quorum")
+                let qbadge = if quorum.is_empty() { "" } else { "<span class=\"mw-badge\">quorum: ${esc(quorum)}</span>" }
+                return "<section class=\"mw-chat-thread\" data-thread=\"${esc_attr(id)}\"><div class=\"mw-panel-head\"><strong>Thread ${esc(id)}</strong>$qbadge</div><div class=\"mw-chat-items\">$inner_html</div></section>"
+            }
+            "Message" => {
+                let agent = prop_get(props, "agent")
+                let role = prop_get(props, "role")
+                let at = prop_get(props, "at")
+                return "<div class=\"mw-chat-msg\"><div class=\"mw-msg-head\"><strong>${esc(agent)}</strong><span class=\"mw-chip\">${esc(role)}</span><span class=\"mw-time\">${esc(at)}</span></div><div class=\"mw-msg-body\">$inner_html</div></div>"
+            }
+            "Proposal" => {
+                let id = prop_get(props, "id")
+                let by = prop_get(props, "by")
+                return "<div class=\"mw-proposal\"><div class=\"mw-msg-head\"><span class=\"mw-badge mw-badge-accent\">PROPOSAL ${esc(id)}</span><span>by ${esc(by)}</span></div><div>$inner_html</div></div>"
+            }
+            "Vote" => {
+                let agent = prop_get(props, "agent")
+                let stance = prop_get(props, "stance")
+                let prop_id = prop_get(props, "proposal")
+                return "<div class=\"mw-vote mw-vote-${esc_attr(stance)}\"><strong>${esc(agent)}</strong> voted <code>${esc(stance)}</code> on <code>${esc(prop_id)}</code> $inner_html</div>"
+            }
+            "Consensus" => {
+                let status = if prop_has(props, "status") { prop_get(props, "status") } else { "accepted" }
+                return "<div class=\"mw-consensus mw-cs-${esc_attr(status)}\"><div class=\"mw-msg-head\"><span class=\"mw-badge mw-badge-ok\">CONSENSUS: ${esc(status)}</span></div><div>$inner_html</div></div>"
+            }
+            "CouncilRuling" => {
+                let id = prop_get(props, "id")
+                let topic = prop_get(props, "topic")
+                return "<section class=\"mw-ruling\" data-ruling=\"${esc_attr(id)}\"><div class=\"mw-panel-head\"><span class=\"mw-badge mw-badge-brass\">RULING ${esc(id)}</span><strong>${esc(topic)}</strong></div><div class=\"mw-ruling-body\">$inner_html</div></section>"
+            }
+            "Decision" => return "<div class=\"mw-ruling-decision\"><strong>Decision</strong><div>$inner_html</div></div>"
+            "Tally" => {
+                let ap = prop_get(props, "approve")
+                let am = prop_get(props, "amend")
+                let rj = prop_get(props, "reject")
+                let ab = prop_get(props, "abstain")
+                return "<div class=\"mw-tally\"><span class=\"mw-badge mw-badge-ok\">Approve: ${esc(ap)}</span><span class=\"mw-badge\">Amend: ${esc(am)}</span><span class=\"mw-badge mw-badge-danger\">Reject: ${esc(rj)}</span><span class=\"mw-badge\">Abstain: ${esc(ab)}</span></div>"
+            }
+            "Dissent" => {
+                let seat = prop_get(props, "seat")
+                return "<blockquote class=\"mw-dissent\"><div class=\"mw-msg-head\"><span class=\"mw-badge mw-badge-warn\">DISSENT</span><strong>${esc(seat)}</strong></div><div>$inner_html</div></blockquote>"
+            }
+            "ActionItems" => return "<div class=\"mw-action-items\"><strong>Action Items</strong>$inner_html</div>"
+            "Learning" => {
+                let id = prop_get(props, "id")
+                let conf = prop_get(props, "confidence")
+                let tags = std.text.join(prop_list(props, "tags"), ", ")
+                return "<aside class=\"mw-memory mw-learning\"><div class=\"mw-msg-head\"><span class=\"mw-badge mw-badge-ok\">LEARNING ${esc(id)}</span><span class=\"mw-chip\">${esc(conf)}</span><span class=\"mw-time\">${esc(tags)}</span></div><div>$inner_html</div></aside>"
+            }
+            "Mistake" => {
+                let id = prop_get(props, "id")
+                let sev = prop_get(props, "severity")
+                let hits = prop_get(props, "hits")
+                let hstr = if hits.is_empty() { "" } else { "<span class=\"mw-chip\">hits: ${esc(hits)}</span>" }
+                return "<aside class=\"mw-memory mw-mistake\"><div class=\"mw-msg-head\"><span class=\"mw-badge mw-badge-danger\">MISTAKE ${esc(id)}</span><span class=\"mw-chip\">${esc(sev)}</span>$hstr</div><div>$inner_html</div></aside>"
+            }
+            _ => {}
+        }
+    }
+
+    // TPS / 5S Add-on components
+    if is_tps_component(tag) {
+        if !opts.enable_tps {
+            doc.diagnostics.push(MdxDiagnostic {
+                severity: "warning",
+                code: "PLUGIN_DISABLED",
+                message: "<$tag> requires plugin \"tps\" to be enabled in marrow.toml",
+                line,
+            })
+            return "<div class=\"mw-plugin-off\">Plugin <code>tps</code> is disabled for <code>&lt;${esc(tag)}&gt;</code></div>"
+        }
+        match tag {
+            "RootCause" => {
+                let id = prop_get(props, "id")
+                let title = prop_get(props, "title")
+                return "<section class=\"mw-rca\" data-rca=\"${esc_attr(id)}\"><div class=\"mw-panel-head\"><span class=\"mw-badge mw-badge-accent\">RCA ${esc(id)}</span><strong>${esc(title)}</strong></div><div class=\"mw-rca-body\">$inner_html</div></section>"
+            }
+            "FiveWhys" => return "<ol class=\"mw-five-whys\">$inner_html</ol>"
+            "Why" => {
+                let n = prop_get(props, "n")
+                return "<li class=\"mw-why\"><span class=\"mw-why-n\">Why ${esc(n)}</span><span class=\"mw-why-t\">$inner_html</span></li>"
+            }
+            "Fishbone" => {
+                let cat = prop_get(props, "category")
+                let cause = prop_get(props, "cause")
+                return "<div class=\"mw-fishbone\"><span class=\"mw-badge mw-badge-brass\">${esc(cat)}</span><span>${esc(cause)}</span></div>"
+            }
+            "Countermeasures" => return "<div class=\"mw-countermeasures\"><strong>Countermeasures (Poka-Yoke)</strong>$inner_html</div>"
+            "KaizenReport" => {
+                let period = prop_get(props, "period")
+                return "<section class=\"mw-kaizen\"><div class=\"mw-panel-head\"><span class=\"mw-badge mw-badge-ok\">KAIZEN</span><strong>${esc(period)}</strong></div><div>$inner_html</div></section>"
+            }
+            "AndonBanner" => {
+                let target = prop_get(props, "target")
+                return "<div class=\"mw-andon-banner\"><strong>ANDON STOP</strong> · ${esc(target)} — $inner_html</div>"
+            }
+            "FiveSBadge" => {
+                let score = prop_get(props, "score")
+                return "<span class=\"mw-badge mw-badge-brass\">5S: ${esc(score)}/100</span>"
+            }
+            _ => {}
+        }
+    }
+
+    // Unknown component diagnostic
+    doc.diagnostics.push(MdxDiagnostic {
+        severity: "warning",
+        code: "UNKNOWN_COMPONENT",
+        message: "Unknown MDX component <$tag>",
+        line,
+    })
+    "<div class=\"mw-unknown-comp\" data-component=\"${esc_attr(tag)}\">$inner_html</div>"
+}
+
+priv fn extract_links_and_headings(body: str, mut doc: MdxDoc) {
+    let in_fence = false
+    let line_no: u64 = 1
+    for line in body.split("\n") {
+        let t = line.trim()
+        if t.starts_with("```") {
+            in_fence = !in_fence
+            line_no += 1
+            continue
+        }
+        if !in_fence {
+            // Headings
+            let hashes: u64 = 0
+            while hashes < t.len() && t.byte(hashes) == '#' { hashes += 1 }
+            if hashes >= 1 && hashes <= 6 && hashes < t.len() && t.byte(hashes) == ' ' {
+                let hv: view str = t[hashes + 1..]
+                let text = hv.to_owned().trim()
+                if hashes == 1 && doc.title.is_empty() {
+                    doc.title = text.clone()
+                }
+                doc.toc.push(TocEntry { level: hashes, text: text.clone(), id: slugify(text) })
+            }
+            // Markdown links `[text](url)`
+            let lp: u64 = 0
+            while lp < line.len() {
+                let hit = try line.find_from("](", lp)
+                let .Ok(mid) = hit else { break }
+                // Skip images `![alt](src)`
+                let end_hit = try line.find_from(")", mid + 2)
+                let .Ok(ep) = end_hit else { break }
+                let tv: view str = line[mid + 2..ep]
+                let target = tv.to_owned().trim()
+                if !target.is_empty() {
+                    doc.links.push(LinkRef { target, line: line_no })
+                }
+                lp = ep + 1
+            }
+        }
+        line_no += 1
+    }
+}
+
+priv fn inject_heading_ids(html_in: str, toc: Vec<TocEntry>) -> str {
+    let out = html_in.clone()
+    for h in toc {
+        let needle = "<h${h.level}>"
+        let repl = "<h${h.level} id=\"${esc_attr(h.id)}\">"
+        if (try out.find(needle)) is .Ok(at) {
+            let before_v: view str = out[0..at]
+            let before = before_v.to_owned()
+            let after_v: view str = out[at + needle.len()..]
+            let after = after_v.to_owned()
+            out = "$before$repl$after"
+        }
+    }
+    out
+}
+
+priv fn make_placeholder(idx: u64) -> str {
+    "MWXSLOT${idx}XEND"
+}
+
+priv fn compile_mdx_inner(raw_src: str, opts: MdxOptions, depth: u64) -> MdxDoc {
+    let doc = MdxDoc {}
+    if depth > 6 {
+        doc.diagnostics.push(MdxDiagnostic {
+            severity: "error",
+            code: "MAX_NESTING",
+            message: "MDX nesting depth exceeded limit (6)",
+            line: 1,
+        })
+        doc.html = esc(raw_src)
+        return doc
+    }
+    let norm = raw_src.replace("\r\n", "\n")
+    let fm = if depth == 0 { parse_frontmatter(norm) } else { Frontmatter {} }
+    let body_v: view str = norm[fm.body_offset..]
+    let body = body_v.to_owned()
+    doc.frontmatter = fm.clone()
+    doc.title = fm_get(fm, "title")
+    doc.description = fm_get(fm, "description")
+
+    let (imports, exports, no_imp) = extract_imports_exports(body)
+    doc.imports = imports
+    doc.exports = exports
+    let cleaned = strip_jsx_comments(no_imp)
+    let interp = interpolate_context(cleaned, fm, opts)
+
+    if depth == 0 {
+        extract_links_and_headings(interp, mut doc)
+    }
+
+    // Two-pass rendering with placeholder protection so fences, directives, and JSX components survive `md.to_html`.
+    let slots: Vec<str> = []
+    let stage = ""
+    let i: u64 = 0
+    let n = interp.len()
+    let in_inline_code = false
+
+    while i < n {
+        let at_line_start = i == 0 || interp.byte(i - 1) == '\n'
+
+        // 0. Inline code span `...` (do not parse JSX tags inside backticks)
+        if !(at_line_start && i + 3 <= n && interp[i..i + 3] == "```") && interp.byte(i) == '`' {
+            in_inline_code = !in_inline_code
+            stage.push("`")
+            i += 1
+            continue
+        }
+        if in_inline_code {
+            if interp.byte(i) == '\n' { in_inline_code = false }
+            stage.push(interp[i..i + 1])
+            i += 1
+            continue
+        }
+
+        // 1. Fenced code block ```
+        if at_line_start && i + 3 <= n && interp[i..i + 3] == "```" {
+            let nl = match (try interp.find_from("\n", i + 3)) {
+                .Ok(p) => p
+                .Err(_) => n
+            }
+            let info_v: view str = interp[i + 3..nl]
+            let meta = parse_fence_meta(info_v.to_owned())
+            let code_start = if nl < n { nl + 1 } else { n }
+            let close_pos = n
+            let after_fence = n
+            let cp = code_start
+            while cp < n {
+                let c_nl = match (try interp.find_from("\n", cp)) {
+                    .Ok(p) => p
+                    .Err(_) => n
+                }
+                let lv: view str = interp[cp..c_nl]
+                if lv.to_owned().trim() == "```" {
+                    close_pos = cp
+                    after_fence = if c_nl < n { c_nl + 1 } else { n }
+                    break
+                }
+                if c_nl >= n { break }
+                cp = c_nl + 1
+            }
+            let code_len = if close_pos > code_start && interp.byte(close_pos - 1) == '\n' { close_pos - 1 } else { close_pos }
+            let code_v: view str = if code_len >= code_start { interp[code_start..code_len] } else { interp[code_start..code_start] }
+            let slot_id = slots.len()
+            slots.push(render_code_block(meta, code_v.to_owned()))
+            stage.push("\n${make_placeholder(slot_id)}\n")
+            i = after_fence
+            continue
+        }
+
+        // 2. Docusaurus directive :::note[Title] ... :::
+        if at_line_start && i + 3 <= n && interp[i..i + 3] == ":::" {
+            let nl = match (try interp.find_from("\n", i + 3)) {
+                .Ok(p) => p
+                .Err(_) => n
+            }
+            let head_v: view str = interp[i + 3..nl]
+            let head = head_v.to_owned().trim()
+            if !head.is_empty() {
+                let kind = head.clone()
+                let dtitle = ""
+                if (try head.find("[")) is .Ok(lb) {
+                    if (try head.find_from("]", lb + 1)) is .Ok(rb) {
+                        let kv: view str = head[0..lb]
+                        kind = kv.to_owned().trim()
+                        let tv: view str = head[lb + 1..rb]
+                        dtitle = tv.to_owned().trim()
+                    }
+                } else if (try head.find(" ")) is .Ok(sp) {
+                    let kv: view str = head[0..sp]
+                    kind = kv.to_owned().trim()
+                    let tv: view str = head[sp + 1..]
+                    dtitle = tv.to_owned().trim()
+                }
+                let d_start = if nl < n { nl + 1 } else { n }
+                let d_end = n
+                let d_after = n
+                let dp = d_start
+                let ddepth: u64 = 1
+                while dp < n {
+                    let d_nl = match (try interp.find_from("\n", dp)) {
+                        .Ok(p) => p
+                        .Err(_) => n
+                    }
+                    let dlv: view str = interp[dp..d_nl]
+                    let dt = dlv.to_owned().trim()
+                    if dt == ":::" {
+                        if ddepth <= 1 {
+                            d_end = dp
+                            d_after = if d_nl < n { d_nl + 1 } else { n }
+                            break
+                        }
+                        ddepth -= 1
+                    } else if dt.starts_with(":::") && dt.len() > 3 {
+                        ddepth += 1
+                    }
+                    if d_nl >= n { break }
+                    dp = d_nl + 1
+                }
+                let inner_v: view str = interp[d_start..d_end]
+                let sub = compile_mdx_inner(inner_v.to_owned(), opts, depth + 1)
+                for sr in sub.symbol_refs { doc.symbol_refs.push(sr.clone()) }
+                for dg in sub.diagnostics { doc.diagnostics.push(dg.clone()) }
+                for cu in sub.components_used { if !doc.components_used.contains(cu) { doc.components_used.push(cu.clone()) } }
+                let slot_id = slots.len()
+                slots.push(render_admonition(kind, dtitle, sub.html))
+                stage.push("\n${make_placeholder(slot_id)}\n")
+                i = d_after
+                continue
+            }
+        }
+
+        // 3. JSX Component `<Tag ... />` or `<Tag ...>...</Tag>`
+        if interp.byte(i) == '<' {
+            if parse_jsx_open_tag(interp, i) is .Some(ot) {
+                let ln = line_at(interp, i)
+                let inner_raw = ""
+                let next_pos = ot.end_pos
+                if !ot.self_closing {
+                    if find_jsx_close_tag(interp, ot.name, ot.end_pos) is .Some((inner_end, after_close)) {
+                        let iv: view str = interp[ot.end_pos..inner_end]
+                        inner_raw = iv.to_owned()
+                        next_pos = after_close
+                    } else {
+                        doc.diagnostics.push(MdxDiagnostic {
+                            severity: "error",
+                            code: "UNCLOSED_TAG",
+                            message: "Unclosed JSX tag <${ot.name}>",
+                            line: ln,
+                        })
+                    }
+                }
+                let sub = if inner_raw.trim().is_empty() {
+                    MdxDoc {}
+                } else {
+                    compile_mdx_inner(inner_raw, opts, depth + 1)
+                }
+                for sr in sub.symbol_refs { doc.symbol_refs.push(sr.clone()) }
+                for dg in sub.diagnostics { doc.diagnostics.push(dg.clone()) }
+                for cu in sub.components_used { if !doc.components_used.contains(cu) { doc.components_used.push(cu.clone()) } }
+
+                let rendered = render_component(ot.name, ot.props, inner_raw, sub.html, opts, mut doc, ln)
+                let slot_id = slots.len()
+                slots.push(rendered)
+                let is_inline_comp = ot.name == "Badge" || ot.name == "Kbd" || ot.name == "SymbolRef" || ot.name == "FiveSBadge"
+                if is_inline_comp {
+                    stage.push(make_placeholder(slot_id))
+                } else {
+                    stage.push("\n${make_placeholder(slot_id)}\n")
+                }
+                i = next_pos
+                continue
+            }
+        }
+
+        stage.push(interp[i..i + 1])
+        i += 1
+    }
+
+    let rendered_html = md.to_html(stage)
+    // Inject heading anchor IDs for top-level docs
+    if depth == 0 {
+        rendered_html = inject_heading_ids(rendered_html, doc.toc)
+    }
+    // Restore protected HTML slots
+    let si: u64 = 0
+    while si < slots.len() {
+        let ph = make_placeholder(si)
+        rendered_html = rendered_html.replace("<p>$ph</p>", slots[si])
+        rendered_html = rendered_html.replace(ph, slots[si])
+        si += 1
+    }
+
+    doc.html = rendered_html
+    if depth == 0 {
+        doc.plain_text = body.replace("\n", " ")
+        doc.word_count = count_words(body)
+        doc.reading_minutes = if doc.word_count < 200 { 1 } else { (doc.word_count + 199) / 200 }
+    }
+    doc
+}
+
+/// Compiles an `.md` or `.mdx` document into HTML, TOC, symbol references, and diagnostics.
+pub fn compile_mdx(src: str, opts: MdxOptions) -> MdxDoc {
+    compile_mdx_inner(src, opts, 0)
+}

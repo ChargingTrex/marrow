@@ -1,0 +1,129 @@
+namespace marrow.collab
+
+priv fn quote_list_mdx(items: Vec<str>) -> str {
+    if items.is_empty() { return "[]" }
+    let parts: Vec<str> = []
+    for it in items {
+        let escaped = it.replace("\"", "\\\"")
+        parts.push("\"$escaped\"")
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// Exports a Kanban board snapshot from SQLite into clean, Git-friendly `.mdx` format.
+pub fn export_kanban_mdx(board_id: str, cards: Vec<KanbanCard>) -> str {
+    let out = "---\ntitle: \"Kanban Board — $board_id\"\nboard_id: \"$board_id\"\n---\n\n"
+    out.push("<KanbanBoard id=\"$board_id\" gateMode=\"strict\">\n")
+    let cols: Vec<(str, str)> = [
+        ("todo", "Todo"),
+        ("in_progress", "In Progress"),
+        ("review", "Review"),
+        ("done", "Done"),
+    ]
+    for (col_id, col_title) in cols {
+        out.push("  <Column id=\"$col_id\" title=\"$col_title\">\n")
+        for c in cards {
+            if c.column_id != col_id { continue }
+            let t_esc = c.title.replace("\"", "\\\"")
+            out.push("    <Card\n")
+            out.push("      id=\"${c.id}\"\n")
+            out.push("      title=\"$t_esc\"\n")
+            out.push("      priority=\"${c.priority}\"\n")
+            if !c.owner.is_empty() {
+                out.push("      owner=\"${c.owner}\"\n")
+            }
+            if !c.worktree.is_empty() {
+                out.push("      worktree=\"${c.worktree}\"\n")
+            }
+            if !c.files.is_empty() {
+                out.push("      files={${quote_list_mdx(c.files)}}\n")
+            }
+            if !c.gates.is_empty() {
+                out.push("      gates={${quote_list_mdx(c.gates)}}\n")
+            }
+            if !c.depends_on.is_empty() {
+                out.push("      dependsOn={${quote_list_mdx(c.depends_on)}}\n")
+            }
+            if c.verified {
+                out.push("      verified=\"true\"\n")
+            }
+            out.push("    >\n")
+            if !c.body.trim().is_empty() {
+                out.push("      ${c.body.trim()}\n")
+            }
+            out.push("    </Card>\n")
+        }
+        out.push("  </Column>\n")
+    }
+    out.push("</KanbanBoard>\n")
+    out
+}
+
+/// Exports a Chat Board channel into a clean `<ChatThread>` `.mdx` file.
+pub fn export_chat_mdx(channel: str, messages: Vec<ChatMessage>) -> str {
+    let out = "---\ntitle: \"Chat Board — #$channel\"\nchannel: \"$channel\"\n---\n\n"
+    out.push("<ChatThread id=\"$channel\">\n")
+    for m in messages {
+        out.push("  <Message id=\"m${m.id}\" agent=\"${m.agent}\" role=\"${m.role}\" at=\"${m.created_at}\">\n")
+        out.push("    ${m.body}\n")
+        out.push("  </Message>\n")
+    }
+    out.push("</ChatThread>\n")
+    out
+}
+
+/// Exports a sealed Agent Council session into an immutable `<CouncilRuling>` `.mdx` ADR record.
+pub fn export_ruling_mdx(session: CouncilSession, entries: Vec<CouncilEntry>, votes: Vec<CouncilVote>) -> str {
+    let approve: i64 = 0
+    let amend: i64 = 0
+    let reject: i64 = 0
+    let abstain: i64 = 0
+    for v in votes {
+        match v.stance {
+            "approve" => { approve += 1 }
+            "amend" => { amend += 1 }
+            "reject" | "block" => { reject += 1 }
+            _ => { abstain += 1 }
+        }
+    }
+    let total_votes = votes.len()
+    let topic_esc = session.topic.replace("\"", "\\\"")
+    let out = "---\nruling_id: \"${session.id}\"\nstatus: \"${session.status}\"\noutcome: \"${session.outcome}\"\nquorum: \"$total_votes/${session.seats.len()}\"\nlinked_cards: ${quote_list_mdx(if session.linked_card.is_empty() { [] } else { [session.linked_card.clone()] })}\n---\n\n"
+    out.push("<CouncilRuling id=\"${session.id}\" topic=\"$topic_esc\">\n")
+    out.push("  <Decision>\n    ${session.decision_summary}\n  </Decision>\n\n")
+    out.push("  <Tally approve={$approve} amend={$amend} reject={$reject} abstain={$abstain} />\n\n")
+    for v in votes {
+        if v.stance == "reject" || v.stance == "block" || v.stance == "amend" {
+            out.push("  <Dissent seat=\"${v.seat}\">\n    ${v.reason}\n  </Dissent>\n\n")
+        }
+    }
+    if !session.action_items.is_empty() {
+        out.push("  <ActionItems>\n")
+        for item in session.action_items {
+            out.push("    - $item\n")
+        }
+        out.push("  </ActionItems>\n\n")
+    }
+    if !entries.is_empty() {
+        out.push("  <Details summary=\"Deliberation Record (${entries.len()} entries)\">\n")
+        for e in entries {
+            out.push("    **Round ${e.round} · ${e.seat} (${e.kind}):** ${e.body}\n\n")
+        }
+        out.push("  </Details>\n")
+    }
+    out.push("</CouncilRuling>\n")
+    out
+}
+
+/// Exports Learnings and Mistakes memory entries into a Git-friendly `.mdx` document.
+pub fn export_memory_mdx(entries: Vec<MemoryEntry>) -> str {
+    let out = "---\ntitle: \"Agent Learnings & Mistakes\"\n---\n\n"
+    for e in entries {
+        if e.kind == "mistake" {
+            out.push("<Mistake\n  id=\"${e.id}\"\n  severity=\"${e.severity}\"\n  agent=\"${e.agent}\"\n  appliesTo={${quote_list_mdx(e.applies_to)}}\n  tags={${quote_list_mdx(e.tags)}}\n  hits={${e.hits}}\n  status=\"${e.status}\"\n  symbol=\"${e.symbol_ref}\"\n>\n  **${e.title}** — ${e.body}\n</Mistake>\n\n")
+        } else {
+            out.push("<Learning\n  id=\"${e.id}\"\n  confidence=\"${e.confidence}\"\n  appliesTo={${quote_list_mdx(e.applies_to)}}\n  tags={${quote_list_mdx(e.tags)}}\n  verifiedBy=\"${e.verified_by}\"\n  status=\"${e.status}\"\n>\n  **${e.title}** — ${e.body}\n</Learning>\n\n")
+        }
+    }
+    out
+}

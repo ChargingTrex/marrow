@@ -1,0 +1,99 @@
+namespace marrow.collab
+
+test "kanban claims, dependencies, MDX import, and export work cleanly" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, CollabStore.Sqlite } {
+        CollabStore.init_schema()?
+        let mdx = """
+<KanbanBoard id="s1">
+  <Column id="todo" title="Todo">
+    <Card id="T-1" title="Core parser" priority="high" files={["pkg/mdx/*"]}>Base parser</Card>
+    <Card id="T-2" title="Blur cache" priority="medium" dependsOn={["T-1"]} files={["pkg/glass/*"]}>Cache target</Card>
+  </Column>
+</KanbanBoard>
+"""
+        let imported = CollabStore.import_kanban_mdx("s1", mdx)?
+        assert imported == 2
+
+        // T-2 is blocked by unfinished T-1
+        let blocked = try CollabStore.claim_task("T-2", "coder-2", "../wt2")
+        assert blocked is .Err(_)
+
+        // Claim T-1 succeeds, competing claim fails
+        let t1 = CollabStore.claim_task("T-1", "coder-1", "../wt1")?
+        assert t1.owner == "coder-1"
+        assert t1.column_id == "in_progress"
+        let clash = try CollabStore.claim_task("T-1", "coder-2", "../wt2")
+        assert clash is .Err(_)
+
+        // Complete T-1 -> unblocks T-2
+        let done = CollabStore.move_task("T-1", "done", "coder-1", "tests green", true)?
+        assert done.verified
+        let t2 = CollabStore.claim_task("T-2", "coder-2", "../wt2")?
+        assert t2.owner == "coder-2"
+
+        let exported = export_kanban_mdx("s1", CollabStore.list_tasks("s1")?)
+        assert exported.contains("<KanbanBoard id=\"s1\"")
+        assert exported.contains("id=\"T-1\"")
+        assert exported.contains("id=\"T-2\"")
+    }
+}
+
+test "council enforces blind round 1, reason on block, quorum, and seals to MDX ruling" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, CollabStore.Sqlite } {
+        CollabStore.init_schema()?
+        let _ = CollabStore.open_council(CouncilSession {
+            id: "CR-1",
+            topic: "Kanban storage",
+            options: ["mdx-only", "hybrid"],
+            seats: ["architect", "skeptic"],
+            quorum: 2,
+        })?
+        // Architect submits Round 1; skeptic MUST NOT see it yet!
+        let _ = CollabStore.submit_council_entry("CR-1", "architect", 1, "position", "", "Prefer hybrid", "bench.json")?
+        let skeptic_view = CollabStore.list_council_entries("CR-1", "skeptic")?
+        assert skeptic_view.is_empty()
+        let arch_view = CollabStore.list_council_entries("CR-1", "architect")?
+        assert arch_view.len() == 1
+
+        // Skeptic submits Round 1 -> blind phase lifts automatically!
+        let _ = CollabStore.submit_council_entry("CR-1", "skeptic", 1, "position", "", "Watch schema drift", "")?
+        let revealed = CollabStore.list_council_entries("CR-1", "skeptic")?
+        assert revealed.len() == 2
+
+        // Block vote without reason fails
+        let bad_vote = try CollabStore.cast_council_vote("CR-1", "skeptic", "mdx-only", "block", "")
+        assert bad_vote is .Err(_)
+
+        let _ = CollabStore.cast_council_vote("CR-1", "architect", "hybrid", "approve", "Atomic locks")?
+        let _ = CollabStore.cast_council_vote("CR-1", "skeptic", "hybrid", "amend", "Keep MDX exports")?
+        let ruling_mdx = CollabStore.seal_council("CR-1", "hybrid", "Use SQLite WAL + MDX snapshots.", ["Export on seal"])?
+        assert ruling_mdx.contains("<CouncilRuling id=\"CR-1\"")
+        assert ruling_mdx.contains("<Dissent seat=\"skeptic\">")
+        assert ruling_mdx.contains("Export on seal")
+    }
+}
+
+test "memory increments repeat hits and returns scoped context bundle" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, CollabStore.Sqlite } {
+        CollabStore.init_schema()?
+        let _ = CollabStore.record_memory(MemoryEntry {
+            id: "M-1", kind: "mistake", title: "Missing mut", severity: "high",
+            applies_to: ["pkg/glass/*"], tags: ["mut"], body: "Pass mut at call site",
+        })?
+        let second = CollabStore.record_memory(MemoryEntry {
+            id: "M-1", kind: "mistake", title: "Missing mut", severity: "high",
+            applies_to: ["pkg/glass/*"], tags: ["mut"], body: "Pass mut at call site",
+        })?
+        assert second.hits == 2
+
+        let _ = CollabStore.record_memory(MemoryEntry {
+            id: "L-1", kind: "learning", title: "Unrelated audio tip",
+            applies_to: ["pkg/audio/*"], tags: ["wav"], body: "Use 44.1k",
+        })?
+
+        let ctx = CollabStore.scoped_context("", ["pkg/glass/surface.blood"], "")?
+        assert ctx.mistakes.len() == 1
+        assert ctx.mistakes[0].id == "M-1"
+        assert ctx.learnings.is_empty()
+    }
+}

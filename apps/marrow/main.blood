@@ -1,0 +1,433 @@
+namespace marrow.app
+
+priv fn flag_val(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag { return args[i + 1].clone() }
+        i += 1
+    }
+    fallback.clone()
+}
+
+priv fn usage() -> str {
+    """
+marrow v0.1.0 — Pure-Blood MDX docs + pluggable Collab & TPS/5S add-ons
+
+Core Commands:
+  marrow init [dir] [--title NAME]
+  marrow build [dir]
+  marrow check [dir]
+  marrow serve [dir] [--port 3000]
+
+Collab Add-on (plugins.enabled contains "collab"):
+  marrow context [--task ID] [--files a,b] [--q QUERY]
+  marrow task add <id> <title> [--files a,b] [--gates g1,g2] [--deps d1,d2]
+  marrow task import <file.mdx> [--board main]
+  marrow task claim <id> --agent <name> [--worktree PATH]
+  marrow task move <id> <col> [--actor NAME] [--verified]
+  marrow task list [--board all]
+  marrow task export [--board main] [--out docs/roadmap.mdx]
+  marrow chat post <channel> <agent> <body> [--role R]
+  marrow chat list <channel>
+  marrow council open <id> <topic> --seats a,b,c [--options x,y] [--quorum N]
+  marrow council submit <id> --seat S --body TEXT [--round 1] [--evidence E]
+  marrow council vote <id> --seat S --stance approve|amend|reject|block [--option O] [--reason R]
+  marrow council seal <id> --outcome O --summary S [--out council/rulings/ID.mdx]
+  marrow council show <id> [--seat viewer]
+  marrow memory add <id> <learning|mistake> <title> <body> [--files a,b] [--tags t1,t2]
+  marrow memory list [--kind all]
+
+TPS / 5S Add-on (plugins.enabled contains "tps"):
+  marrow 5s [dir]
+  marrow andon pull <task-id> --by <actor> --reason <text> [--evidence E]
+  marrow andon resolve <id> --by <actor> --resolution <text>
+  marrow andon list
+  marrow rca add <id> <title> --why "1|2|3" [--fishbone "cat:cause"] [--fix TEXT] [--out path.mdx]
+  marrow kaizen
+"""
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    if raw.trim().is_empty() { return [] }
+    let out: Vec<str> = []
+    for p in raw.split(",") {
+        let t = p.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn ensure_db_dir(db_path: str) needs { std.sys.Fs } {
+    if (try db_path.rfind("/")) is .Ok(slash) {
+        let dv: view str = db_path[0..slash]
+        let dir = dv.to_owned()
+        if !dir.is_empty() {
+            let _ = try std.sys.Fs.make_dir_all(dir)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let exit_code: u8 = 0
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+            let _ = try std.sys.Stdio.write_out(usage())
+            return 0
+        }
+        let cmd = args[0]
+        let root = "."
+        let cfg = load_config(root)
+        try {
+            match cmd {
+                "init" => {
+                    let target = if args.len() > 1 && !args[1].starts_with("--") { args[1] } else { "." }
+                    let title = flag_val(args, "--title", "Marrow Docs")
+                    let msg = init_site(target, title)?
+                    std.sys.Stdio.write_out("$msg\n")?
+                }
+                "build" => {
+                    let target = if args.len() > 1 && !args[1].starts_with("--") { args[1] } else { "." }
+                    let c = load_config(target)
+                    let count = build_site(target, c.clone())?
+                    std.sys.Stdio.write_out("Built $count MDX page(s) -> ${c.out_dir}/\n")?
+                }
+                "check" => {
+                    let target = if args.len() > 1 && !args[1].starts_with("--") { args[1] } else { "." }
+                    let c = load_config(target)
+                    let rep = check_site(target, c)
+                    for d in rep.diagnostics {
+                        std.sys.Stdio.eprintln("[${d.severity}] ${d.code} (line ${d.line}): ${d.message}")
+                    }
+                    std.sys.Stdio.write_out("Checked ${rep.pages_checked} page(s), ${rep.symbol_refs_checked} symbol ref(s), ${rep.broken_links} broken link(s)\n")?
+                    if !rep.ok { exit_code = 1 }
+                }
+                "serve" => {
+                    let target = if args.len() > 1 && !args[1].starts_with("--") { args[1] } else { "." }
+                    let c = load_config(target)
+                    let port_u64 = (try std.num.parse_u64(flag_val(args, "--port", "3000"))).ok() ?? 3000
+                    let port = if port_u64 > 0 && port_u64 <= 65535 { port_u64.to_u16() } else { 3000 }
+                    let db_full = std.path.join(target, c.db_path)
+                    ensure_db_dir(db_full)
+                    provide {
+                        sql.sqlite.Open(db_full, .{}),
+                        marrow.collab.CollabStore.Sqlite,
+                        marrow.tps.TpsStore.Sqlite,
+                        FromStaticEnv(StaticEnv { root_dir: target.clone(), cfg: c.clone() }),
+                    } {
+                        if has_plugin(c, "collab") { marrow.collab.CollabStore.init_schema()? }
+                        if has_plugin(c, "tps") { marrow.tps.TpsStore.init_schema()? }
+                        std.sys.Stdio.eprintln("Marrow serving '${c.title}' at http://0.0.0.0:$port (plugins: ${std.text.join(c.plugins, ", ")})")
+                        provide { MarrowApp } {
+                            let listener = http.listen_on(http.ANY_ADDR, port)?
+                            defer { std.sys.Net.close(move listener) ?? () }
+                            let signals = std.sys.Signals.open([.Int, .Term])?
+                            defer { signals.close() ?? () }
+                            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+                        }
+                    }
+                }
+                _ => {
+                    let db_full = std.path.join(root, cfg.db_path)
+                    ensure_db_dir(db_full)
+                    provide {
+                        sql.sqlite.Open(db_full, .{}),
+                        marrow.collab.CollabStore.Sqlite,
+                        marrow.tps.TpsStore.Sqlite,
+                    } {
+                        if has_plugin(cfg, "collab") { marrow.collab.CollabStore.init_schema()? }
+                        if has_plugin(cfg, "tps") { marrow.tps.TpsStore.init_schema()? }
+
+                        match cmd {
+                            "context" => {
+                                let tid = flag_val(args, "--task", "")
+                                let files = split_csv(flag_val(args, "--files", ""))
+                                let q = flag_val(args, "--q", "")
+                                let bundle = marrow.collab.CollabStore.scoped_context(tid, files, q)?
+                                std.sys.Stdio.write_out("${std.json.encode<marrow.collab.ContextBundle>(bundle)}\n")?
+                            }
+                            "task" => {
+                                if !has_plugin(cfg, "collab") {
+                                    std.sys.Stdio.eprintln("Plugin 'collab' is disabled in marrow.toml")
+                                    return 1
+                                }
+                                let sub = if args.len() > 1 { args[1] } else { "list" }
+                                match sub {
+                                    "add" if args.len() >= 4 => {
+                                        let card = marrow.collab.CollabStore.upsert_task(marrow.collab.KanbanCard {
+                                            id: args[2].clone(), title: args[3].clone(),
+                                            board_id: flag_val(args, "--board", "main"),
+                                            priority: flag_val(args, "--priority", "medium"),
+                                            files: split_csv(flag_val(args, "--files", "")),
+                                            gates: split_csv(flag_val(args, "--gates", "")),
+                                            depends_on: split_csv(flag_val(args, "--deps", "")),
+                                            body: flag_val(args, "--body", ""),
+                                        })?
+                                        std.sys.Stdio.write_out("Saved task ${card.id} [${card.column_id}]\n")?
+                                    }
+                                    "import" if args.len() >= 3 => {
+                                        let raw = std.sys.Fs.read_text(args[2])?
+                                        let n = marrow.collab.CollabStore.import_kanban_mdx(flag_val(args, "--board", "main"), raw)?
+                                        std.sys.Stdio.write_out("Imported $n card(s) from ${args[2]}\n")?
+                                    }
+                                    "claim" if args.len() >= 3 => {
+                                        let agent = flag_val(args, "--agent", "agent")
+                                        let wt = flag_val(args, "--worktree", "")
+                                        if has_plugin(cfg, "tps") {
+                                            let all = marrow.collab.CollabStore.list_tasks("all")?
+                                            let target = marrow.collab.CollabStore.get_task(args[2])?
+                                            let wip = marrow.tps.evaluate_wip(all, target, agent, cfg.tps)
+                                            if !wip.ok {
+                                                std.sys.Stdio.eprintln("TPS WIP blocked: ${wip.message}")
+                                                return 1
+                                            }
+                                        }
+                                        let c = marrow.collab.CollabStore.claim_task(args[2], agent, wt)?
+                                        std.sys.Stdio.write_out("Claimed ${c.id} -> ${c.owner} (${c.column_id})\n")?
+                                    }
+                                    "move" if args.len() >= 4 => {
+                                        let verified = args.contains("--verified")
+                                        let c = marrow.collab.CollabStore.move_task(args[2], args[3], flag_val(args, "--actor", "agent"), flag_val(args, "--note", ""), verified)?
+                                        std.sys.Stdio.write_out("Moved ${c.id} -> ${c.column_id}\n")?
+                                    }
+                                    "export" => {
+                                        let board = flag_val(args, "--board", "main")
+                                        let mdx = marrow.collab.export_kanban_mdx(board, marrow.collab.CollabStore.list_tasks(board)?)
+                                        let out_p = flag_val(args, "--out", "")
+                                        if out_p.is_empty() {
+                                            std.sys.Stdio.write_out(mdx)?
+                                        } else {
+                                            std.sys.write_text(out_p, mdx)?
+                                            std.sys.Stdio.write_out("Exported board '$board' -> $out_p\n")?
+                                        }
+                                    }
+                                    _ => {
+                                        let board = flag_val(args, "--board", "all")
+                                        let tasks = marrow.collab.CollabStore.list_tasks(board)?
+                                        for t in tasks {
+                                            let f = if t.andon_frozen { " [ANDON]" } else { "" }
+                                            std.sys.Stdio.write_out("${t.id}  [${t.column_id}]$f  ${t.owner}  ${t.title}\n")?
+                                        }
+                                    }
+                                }
+                            }
+                            "chat" => {
+                                if !has_plugin(cfg, "collab") { std.sys.Stdio.eprintln("Plugin 'collab' disabled"); return 1 }
+                                let sub = if args.len() > 1 { args[1] } else { "list" }
+                                if sub == "post" && args.len() >= 5 {
+                                    let m = marrow.collab.CollabStore.post_chat(args[2], flag_val(args, "--task", ""), args[3], flag_val(args, "--role", "agent"), "message", args[4], flag_val(args, "--evidence", ""))?
+                                    std.sys.Stdio.write_out("Posted #${m.channel} #${m.id} by ${m.agent}\n")?
+                                } else {
+                                    let ch = if args.len() >= 3 { args[2] } else { "general" }
+                                    for m in marrow.collab.CollabStore.list_chat(ch)? {
+                                        std.sys.Stdio.write_out("[${m.created_at}] ${m.agent} (${m.role}): ${m.body}\n")?
+                                    }
+                                }
+                            }
+                            "council" => {
+                                if !has_plugin(cfg, "collab") { std.sys.Stdio.eprintln("Plugin 'collab' disabled"); return 1 }
+                                let sub = if args.len() > 1 { args[1] } else { "list" }
+                                match sub {
+                                    "open" if args.len() >= 4 => {
+                                        let q = ((try std.num.parse_u64(flag_val(args, "--quorum", "2"))).ok() ?? 2).to_i64()
+                                        let s = marrow.collab.CollabStore.open_council(marrow.collab.CouncilSession {
+                                            id: args[2].clone(), topic: args[3].clone(),
+                                            seats: split_csv(flag_val(args, "--seats", "architect,verifier,skeptic")),
+                                            options: split_csv(flag_val(args, "--options", "A,B")),
+                                            quorum: q,
+                                            linked_card: flag_val(args, "--card", ""),
+                                        })?
+                                        std.sys.Stdio.write_out("Opened council ${s.id} [phase=${s.phase}, quorum=${s.quorum}]\n")?
+                                    }
+                                    "submit" if args.len() >= 3 => {
+                                        let round = ((try std.num.parse_u64(flag_val(args, "--round", "1"))).ok() ?? 1).to_i64()
+                                        let e = marrow.collab.CollabStore.submit_council_entry(
+                                            args[2], flag_val(args, "--seat", "architect"), round,
+                                            flag_val(args, "--kind", "position"), flag_val(args, "--target", ""),
+                                            flag_val(args, "--body", ""), flag_val(args, "--evidence", ""),
+                                        )?
+                                        std.sys.Stdio.write_out("Recorded round ${e.round} entry by ${e.seat}\n")?
+                                    }
+                                    "vote" if args.len() >= 3 => {
+                                        let v = marrow.collab.CollabStore.cast_council_vote(
+                                            args[2], flag_val(args, "--seat", "architect"),
+                                            flag_val(args, "--option", ""), flag_val(args, "--stance", "approve"),
+                                            flag_val(args, "--reason", ""),
+                                        )?
+                                        std.sys.Stdio.write_out("Vote recorded: ${v.seat} -> ${v.stance}\n")?
+                                    }
+                                    "seal" if args.len() >= 3 => {
+                                        let mdx = marrow.collab.CollabStore.seal_council(
+                                            args[2], flag_val(args, "--outcome", "accepted"),
+                                            flag_val(args, "--summary", "Approved by council"),
+                                            split_csv(flag_val(args, "--actions", "")),
+                                        )?
+                                        let out_p = flag_val(args, "--out", "council/rulings/${args[2]}.mdx")
+                                        ensure_db_dir(out_p)
+                                        std.sys.write_text(out_p, mdx)?
+                                        std.sys.Stdio.write_out("Sealed ruling ${args[2]} -> $out_p\n")?
+                                    }
+                                    "show" if args.len() >= 3 => {
+                                        let viewer = flag_val(args, "--seat", "chair")
+                                        let s = marrow.collab.CollabStore.get_council(args[2])?
+                                        let entries = marrow.collab.CollabStore.list_council_entries(args[2], viewer)?
+                                        std.sys.Stdio.write_out("${s.id}: ${s.topic} [${s.status}/${s.phase}] (${entries.len()} visible entries)\n")?
+                                        for e in entries {
+                                            std.sys.Stdio.write_out("  R${e.round} ${e.seat}: ${e.body}\n")?
+                                        }
+                                    }
+                                    _ => {
+                                        for s in marrow.collab.CollabStore.list_councils()? {
+                                            std.sys.Stdio.write_out("${s.id}  [${s.status}/${s.phase}]  ${s.topic}\n")?
+                                        }
+                                    }
+                                }
+                            }
+                            "memory" => {
+                                if !has_plugin(cfg, "collab") { std.sys.Stdio.eprintln("Plugin 'collab' disabled"); return 1 }
+                                let sub = if args.len() > 1 { args[1] } else { "list" }
+                                if sub == "add" && args.len() >= 6 {
+                                    let m = marrow.collab.CollabStore.record_memory(marrow.collab.MemoryEntry {
+                                        id: args[2].clone(), kind: args[3].clone(), title: args[4].clone(), body: args[5].clone(),
+                                        severity: flag_val(args, "--severity", "medium"),
+                                        applies_to: split_csv(flag_val(args, "--files", "")),
+                                        tags: split_csv(flag_val(args, "--tags", "")),
+                                        symbol_ref: flag_val(args, "--symbol", ""),
+                                        agent: flag_val(args, "--agent", "agent"),
+                                    })?
+                                    std.sys.Stdio.write_out("Recorded ${m.kind} ${m.id} (hits=${m.hits})\n")?
+                                } else {
+                                    for m in marrow.collab.CollabStore.list_memory(flag_val(args, "--kind", "all"), "all")? {
+                                        std.sys.Stdio.write_out("${m.id} [${m.kind}] hits=${m.hits} ${m.title}\n")?
+                                    }
+                                }
+                            }
+                            "5s" => {
+                                if !has_plugin(cfg, "tps") { std.sys.Stdio.eprintln("Plugin 'tps' is disabled in marrow.toml"); return 1 }
+                                let check = check_site(root, cfg)
+                                let rep = marrow.tps.TpsStore.record_5s_audit(check.dead_symbol_refs, check.broken_links, cfg.tps)?
+                                std.sys.Stdio.write_out("5S Score: ${rep.score}/100 (Seiri=${rep.seiri_score} Seiton=${rep.seiton_score} Seiso=${rep.seiso_score} Seiketsu=${rep.seiketsu_score} Shitsuke=${rep.shitsuke_score})\n")?
+                                for f in rep.findings {
+                                    std.sys.Stdio.write_out("  [${f.pillar}/${f.severity}] ${f.message}\n")?
+                                }
+                                if !rep.passed { exit_code = 1 }
+                            }
+                            "andon" => {
+                                if !has_plugin(cfg, "tps") { std.sys.Stdio.eprintln("Plugin 'tps' disabled"); return 1 }
+                                let sub = if args.len() > 1 { args[1] } else { "list" }
+                                if sub == "pull" && args.len() >= 3 {
+                                    let a = marrow.tps.TpsStore.pull_andon(args[2], flag_val(args, "--by", "agent"), flag_val(args, "--severity", "high"), flag_val(args, "--reason", "Quality stop"), flag_val(args, "--evidence", ""))?
+                                    std.sys.Stdio.write_out("ANDON #${a.id} pulled on ${a.target_task} (frozen)\n")?
+                                } else if sub == "resolve" && args.len() >= 3 {
+                                    let aid = ((try std.num.parse_u64(args[2])).ok() ?? 0).to_i64()
+                                    let a = marrow.tps.TpsStore.resolve_andon(aid, flag_val(args, "--by", "human"), flag_val(args, "--resolution", "Resolved"))?
+                                    std.sys.Stdio.write_out("ANDON #${a.id} resolved on ${a.target_task}\n")?
+                                } else {
+                                    for a in marrow.tps.TpsStore.list_andons(true)? {
+                                        std.sys.Stdio.write_out("#${a.id}  ${a.target_task}  ${a.reason}\n")?
+                                    }
+                                }
+                            }
+                            "rca" => {
+                                if !has_plugin(cfg, "tps") { std.sys.Stdio.eprintln("Plugin 'tps' disabled"); return 1 }
+                                let sub = if args.len() > 1 { args[1] } else { "list" }
+                                if sub == "add" && args.len() >= 4 {
+                                    let whys: Vec<marrow.tps.WhyStep> = []
+                                    let wn: u64 = 1
+                                    for part in flag_val(args, "--why", "").split("|") {
+                                        let t = part.trim()
+                                        if !t.is_empty() {
+                                            whys.push(marrow.tps.WhyStep { level: wn, statement: t })
+                                            wn += 1
+                                        }
+                                    }
+                                    let fish: Vec<marrow.tps.FishboneItem> = []
+                                    let fb_raw = flag_val(args, "--fishbone", "")
+                                    if (try fb_raw.find(":")) is .Ok(cp) {
+                                        let cv: view str = fb_raw[0..cp]
+                                        let cat = cv.to_owned().trim()
+                                        let bv: view str = fb_raw[cp + 1..]
+                                        let cause = bv.to_owned().trim()
+                                        fish.push(marrow.tps.FishboneItem { category: cat, cause })
+                                    }
+                                    let rca = marrow.tps.TpsStore.save_rca(marrow.tps.RcaRecord {
+                                        id: args[2].clone(), title: args[3].clone(),
+                                        trigger: flag_val(args, "--trigger", "manual"),
+                                        whys, fishbone: fish,
+                                        countermeasures: split_csv(flag_val(args, "--fix", "")),
+                                    })?
+                                    let out_p = flag_val(args, "--out", "memory/rca/${rca.id}.mdx")
+                                    ensure_db_dir(out_p)
+                                    std.sys.write_text(out_p, marrow.tps.export_rca_mdx(rca))?
+                                    std.sys.Stdio.write_out("Saved RCA ${rca.id} -> $out_p\n")?
+                                } else {
+                                    for r in marrow.tps.TpsStore.list_rcas()? {
+                                        std.sys.Stdio.write_out("${r.id} [${r.status}] ${r.title}\n")?
+                                    }
+                                }
+                            }
+                            "kaizen" => {
+                                if !has_plugin(cfg, "tps") { std.sys.Stdio.eprintln("Plugin 'tps' disabled"); return 1 }
+                                let d = marrow.tps.TpsStore.kaizen_digest(cfg.tps)?
+                                std.sys.Stdio.write_out("${std.json.encode<marrow.tps.KaizenDigest>(d)}\n")?
+                            }
+                            _ => {
+                                std.sys.Stdio.write_out(usage())?
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            marrow.collab.CollabError.NotFound { id } => {
+                std.sys.Stdio.eprintln("marrow collab not found: $id")
+                exit_code = 1
+            }
+            marrow.collab.CollabError.InvalidInput { message } => {
+                std.sys.Stdio.eprintln("marrow invalid input: $message")
+                exit_code = 1
+            }
+            marrow.collab.CollabError.Conflict { message } => {
+                std.sys.Stdio.eprintln("marrow conflict: $message")
+                exit_code = 1
+            }
+            marrow.collab.CollabError.Blocked { message } => {
+                std.sys.Stdio.eprintln("marrow blocked: $message")
+                exit_code = 1
+            }
+            marrow.collab.CollabError.Database { message } => {
+                std.sys.Stdio.eprintln("marrow db error: $message")
+                exit_code = 1
+            }
+            marrow.tps.TpsError.NotFound { id } => {
+                std.sys.Stdio.eprintln("marrow tps not found: $id")
+                exit_code = 1
+            }
+            marrow.tps.TpsError.InvalidInput { message } => {
+                std.sys.Stdio.eprintln("marrow tps invalid: $message")
+                exit_code = 1
+            }
+            marrow.tps.TpsError.WipExceeded { message } => {
+                std.sys.Stdio.eprintln("marrow wip exceeded: $message")
+                exit_code = 1
+            }
+            marrow.tps.TpsError.Database { message } => {
+                std.sys.Stdio.eprintln("marrow tps db error: $message")
+                exit_code = 1
+            }
+            marrow.tps.TpsError.Collab { message } => {
+                std.sys.Stdio.eprintln("marrow tps collab error: $message")
+                exit_code = 1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("marrow io error ($path): $kind")
+                exit_code = 1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("marrow command failed")
+                exit_code = 1
+            }
+        }
+    }
+    exit_code
+}

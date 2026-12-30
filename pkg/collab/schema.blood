@@ -1,0 +1,106 @@
+namespace marrow.collab
+
+pub const COLLAB_SCHEMA_SQL: str = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    board_id TEXT NOT NULL DEFAULT 'main',
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    column_id TEXT NOT NULL DEFAULT 'todo',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    owner TEXT NOT NULL DEFAULT '',
+    worktree TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    gates_json TEXT NOT NULL DEFAULT '[]',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    position INTEGER NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0,
+    andon_frozen INTEGER NOT NULL DEFAULT 0,
+    bounce_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    from_col TEXT NOT NULL DEFAULT '',
+    to_col TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    task_id TEXT NOT NULL DEFAULT '',
+    agent TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'agent',
+    kind TEXT NOT NULL DEFAULT 'message',
+    body TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_channel ON chat_messages(channel);
+
+CREATE TABLE IF NOT EXISTS council_sessions (
+    id TEXT PRIMARY KEY,
+    topic TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '[]',
+    seats_json TEXT NOT NULL DEFAULT '[]',
+    quorum INTEGER NOT NULL DEFAULT 2,
+    max_rounds INTEGER NOT NULL DEFAULT 3,
+    require_human INTEGER NOT NULL DEFAULT 0,
+    linked_card TEXT NOT NULL DEFAULT '',
+    phase TEXT NOT NULL DEFAULT 'blind',
+    status TEXT NOT NULL DEFAULT 'open',
+    outcome TEXT NOT NULL DEFAULT '',
+    decision_summary TEXT NOT NULL DEFAULT '',
+    action_items_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    sealed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS council_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    round INTEGER NOT NULL DEFAULT 1,
+    kind TEXT NOT NULL DEFAULT 'position',
+    target_seat TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_council_entries_sid ON council_entries(session_id);
+
+CREATE TABLE IF NOT EXISTS council_votes (
+    session_id TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    option_choice TEXT NOT NULL DEFAULT '',
+    stance TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, seat)
+);
+
+CREATE TABLE IF NOT EXISTS memory_entries (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'learning',
+    title TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'medium',
+    confidence TEXT NOT NULL DEFAULT 'high',
+    agent TEXT NOT NULL DEFAULT '',
+    applies_to_json TEXT NOT NULL DEFAULT '[]',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    symbol_ref TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    verified_by TEXT NOT NULL DEFAULT '',
+    hits INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    updated_at TEXT NOT NULL
+);
+"""

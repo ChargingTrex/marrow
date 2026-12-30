@@ -1,0 +1,133 @@
+namespace marrow.mdx
+
+test "frontmatter parses scalars, inline lists, and block lists" {
+    let src = """
+---
+title: "Glass Surface"
+sidebar_position: 2
+tags: ["ui", "glass"]
+authors:
+  - coder-1
+  - reviewer-1
+---
+# Heading
+"""
+    let fm = parse_frontmatter(src)
+    assert fm_get(fm, "title") == "Glass Surface"
+    assert fm_get(fm, "sidebar_position") == "2"
+    assert fm_get_list(fm, "tags").len() == 2
+    assert fm_get_list(fm, "authors").len() == 2
+    assert fm.body_offset > 0
+}
+
+test "compile_mdx renders directives, tabs, code meta, symbol refs, and partials" {
+    let src = """
+---
+title: Intro
+---
+import NoteBox from "./_note.mdx"
+
+# Welcome to {site.title}
+
+:::tip[Fast Tip]
+Use **pure Blood** with `{frontMatter.title}`.
+:::
+
+<Tabs groupId="os">
+  <TabItem value="mac" label="macOS" default>Run `marrow serve`</TabItem>
+  <TabItem value="linux" label="Linux">Run `./marrow serve`</TabItem>
+</Tabs>
+
+```blood title="src/main.blood" {2} showLineNumbers
+pub fn main() -> u8 {
+    return 0
+}
+```
+
+<SymbolRef file="src/lib.blood" symbol="apply_tint" params={2} />
+<NoteBox label="Shared">Reused content</NoteBox>
+"""
+    let opts = MdxOptions {
+        site_title: "Marrow Docs",
+        partials: [PartialDef { name: "NoteBox", body: "**{props.label}:** {children}" }],
+    }
+    let doc = compile_mdx(src, opts)
+    assert doc.title == "Intro"
+    assert doc.html.contains("Welcome to Marrow Docs")
+    assert doc.html.contains("mw-ad-tip")
+    assert doc.html.contains("Fast Tip")
+    assert doc.html.contains("mw-tabs")
+    assert doc.html.contains("data-label=\"macOS\"")
+    assert doc.html.contains("src/main.blood")
+    assert doc.html.contains("mw-cl-hl")
+    assert doc.html.contains("mw-ln")
+    assert doc.html.contains("Shared:")
+    assert doc.symbol_refs.len() == 1
+    assert doc.symbol_refs[0].symbol == "apply_tint"
+    assert doc.symbol_refs[0].expected_params == 2
+    assert doc.imports.len() == 1
+    assert doc.toc.len() == 1
+}
+
+test "extract_kanban_cards parses inline MDX Kanban board" {
+    let src = """
+<KanbanBoard id="sprint-1" gateMode="strict">
+  <Column id="todo" title="Todo">
+    <Card id="TASK-12" title="Blur pass" priority="high" files={["pkg/glass/*"]} gates={["blood test"]}>
+      Implement dual-Kawase blur.
+    </Card>
+  </Column>
+</KanbanBoard>
+"""
+    let cards = extract_kanban_cards(src)
+    assert cards.len() == 1
+    assert cards[0].id == "TASK-12"
+    assert cards[0].column_id == "todo"
+    assert cards[0].priority == "high"
+    assert cards[0].files.len() == 1
+    assert cards[0].gates.len() == 1
+}
+
+test "verify_symbol_ref catches missing and drifted signatures" {
+    let code = "pub fn apply_tint(mut cfg: Config, amount: f32) -> u8 { 0 }\n"
+    let ok = verify_symbol_ref(SymbolRef { file: "a.blood", symbol: "apply_tint", expected_params: 2 }, code)
+    assert ok.ok
+    let drift = verify_symbol_ref(SymbolRef { file: "a.blood", symbol: "apply_tint", expected_params: 1 }, code)
+    assert !drift.ok
+    assert drift.code == "SYMBOL_DRIFT"
+    let missing = verify_symbol_ref(SymbolRef { file: "a.blood", symbol: "nope", expected_params: -1 }, code)
+    assert !missing.ok
+    assert missing.code == "SYMBOL_NOT_FOUND"
+}
+
+test "plugin gating disables collab and tps tags cleanly" {
+    let src = """
+<CouncilRuling id="CR-1" topic="Test">
+  <Decision>Use hybrid storage.</Decision>
+</CouncilRuling>
+<RootCause id="RCA-1" title="Drift">
+  <FiveWhys><Why n={1}>Drifted</Why></FiveWhys>
+</RootCause>
+"""
+    let off = compile_mdx(src, MdxOptions { enable_collab: false, enable_tps: false })
+    assert off.diagnostics.len() >= 2
+    assert off.html.contains("PLUGIN_DISABLED") || off.html.contains("is disabled")
+
+    let on = compile_mdx(src, MdxOptions { enable_collab: true, enable_tps: true })
+    assert on.diagnostics.is_empty()
+    assert on.html.contains("mw-ruling")
+    assert on.html.contains("mw-five-whys")
+}
+
+test "glob_match handles wildcards and exact paths" {
+    assert glob_match("pkg/glass/*", "pkg/glass/surface.blood")
+    assert !glob_match("pkg/glass/*", "pkg/island/morph.blood")
+    assert glob_match("*.mdx", "docs/intro.mdx")
+    assert glob_match("pkg/a/**", "pkg/a/b/c.blood")
+}
+
+test "compile_mdx ignores JSX-like tags inside inline backticks" {
+    let doc = compile_mdx("Mention `<SymbolRef>` and `<KanbanBoard>` in prose.", MdxOptions {})
+    assert doc.diagnostics.is_empty()
+    assert doc.symbol_refs.is_empty()
+}

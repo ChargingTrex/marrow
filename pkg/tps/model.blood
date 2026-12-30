@@ -1,0 +1,124 @@
+namespace marrow.tps
+
+/// Errors returned by the optional TPS & 5S add-on.
+@derive(Eq, Show)
+pub enum TpsError {
+    NotFound { id: str }
+    InvalidInput { message: str }
+    WipExceeded { message: str }
+    Database { message: str }
+    Collab { message: str }
+}
+
+/// Configuration for Toyota Production System guardrails.
+@derive(std.Json, Eq)
+pub struct TpsConfig {
+    pub wip_limit_per_agent: u64 = 2
+    pub wip_limit_in_progress: u64 = 6
+    pub poka_yoke_threshold: i64 = 3
+    pub five_s_min_score: u64 = 85
+}
+
+/// An Andon cord stop event that freezes a task (and optionally alerts chat boards).
+@derive(std.Json, Eq)
+pub struct AndonEvent {
+    pub id: i64 = 0
+    pub target_task: str = ""
+    pub pulled_by: str = ""
+    pub severity: str = "high"
+    pub reason: str = ""
+    pub evidence: str = ""
+    pub status: str = "active"
+    pub resolution: str = ""
+    pub created_at: str = ""
+    pub resolved_at: str = ""
+}
+
+/// One step in a 5 Whys causal chain.
+@derive(std.Json, Eq)
+pub struct WhyStep {
+    pub level: u64 = 1
+    pub statement: str = ""
+}
+
+/// One Ishikawa (Fishbone) cause entry.
+@derive(std.Json, Eq)
+pub struct FishboneItem {
+    pub category: str = "Context / Memory"
+    pub cause: str = ""
+}
+
+/// Structured Root-Cause Analysis record (5 Whys + Fishbone + A3 countermeasures).
+@derive(std.Json, Eq)
+pub struct RcaRecord {
+    pub id: str = ""
+    pub title: str = ""
+    pub trigger: str = ""
+    pub severity: str = "high"
+    pub status: str = "open"
+    pub whys: Vec<WhyStep> = []
+    pub fishbone: Vec<FishboneItem> = []
+    pub countermeasures: Vec<str> = []
+    pub linked_mistakes: Vec<str> = []
+    pub verify_metric: str = ""
+    pub created_at: str = ""
+}
+
+/// One finding from a 5S workspace hygiene audit.
+@derive(std.Json, Eq)
+pub struct FiveSFinding {
+    pub pillar: str = "Seiri"
+    pub severity: str = "warning"
+    pub target: str = ""
+    pub message: str = ""
+}
+
+/// Full 5S audit result across Seiri, Seiton, Seiso, Seiketsu, and Shitsuke.
+@derive(std.Json, Eq)
+pub struct FiveSReport {
+    pub score: u64 = 100
+    pub seiri_score: u64 = 20
+    pub seiton_score: u64 = 20
+    pub seiso_score: u64 = 20
+    pub seiketsu_score: u64 = 20
+    pub shitsuke_score: u64 = 20
+    pub passed: bool = true
+    pub findings: Vec<FiveSFinding> = []
+    pub audited_at: str = ""
+}
+
+/// A recurring mistake eligible for Poka-Yoke graduation into an automated rule/gate.
+@derive(std.Json, Eq)
+pub struct PokaYokeCandidate {
+    pub memory_id: str = ""
+    pub title: str = ""
+    pub hits: i64 = 0
+    pub severity: str = "medium"
+    pub applies_to: Vec<str> = []
+    pub suggested_rule: str = ""
+}
+
+/// Kaizen PDCA continuous-improvement metrics digest.
+@derive(std.Json, Eq)
+pub struct KaizenDigest {
+    pub total_tasks: u64 = 0
+    pub done_tasks: u64 = 0
+    pub verified_done_pct: u64 = 100
+    pub total_bounces: i64 = 0
+    pub active_andons: u64 = 0
+    pub total_andons: u64 = 0
+    pub open_rcas: u64 = 0
+    pub poka_yoke_candidates: Vec<PokaYokeCandidate> = []
+    pub latest_5s_score: u64 = 100
+    pub top_wastes: Vec<str> = []
+}
+
+/// Summary of an active WIP limit check.
+@derive(std.Json, Eq)
+pub struct WipCheck {
+    pub ok: bool = true
+    pub global_wip: u64 = 0
+    pub agent_wip: u64 = 0
+    pub overlap_task: str = ""
+    pub message: str = ""
+}

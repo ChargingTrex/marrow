@@ -1,0 +1,135 @@
+namespace marrow.app
+
+priv const ROUTE_HOME: u32 = 1
+priv const ROUTE_DOCS_ROOT: u32 = 2
+priv const ROUTE_DOCS_SLUG: u32 = 3
+priv const ROUTE_KANBAN: u32 = 4
+priv const ROUTE_CHAT: u32 = 5
+priv const ROUTE_COUNCIL: u32 = 6
+priv const ROUTE_MEMORY: u32 = 7
+priv const ROUTE_TPS: u32 = 8
+priv const ROUTE_CSS: u32 = 9
+priv const ROUTE_JS: u32 = 10
+priv const ROUTE_API_HEALTH: u32 = 20
+priv const ROUTE_API_TASKS: u32 = 21
+priv const ROUTE_API_CHAT: u32 = 22
+priv const ROUTE_API_COUNCIL: u32 = 23
+priv const ROUTE_API_MEMORY: u32 = 24
+priv const ROUTE_API_KAIZEN: u32 = 25
+priv const ROUTE_API_ANDON: u32 = 26
+
+/// Runtime context service injected into `MarrowApp`.
+pub service SiteEnv {
+    fn root() -> str;
+    fn config() -> MarrowConfig;
+}
+
+pub struct StaticEnv {
+    pub root_dir: str
+    pub cfg: MarrowConfig
+}
+
+pub layer FromStaticEnv(env: StaticEnv): SiteEnv {
+    fn root() -> str { env.root_dir.clone() }
+    fn config() -> MarrowConfig { env.cfg.clone() }
+}
+
+priv fn qparam(raw_query: [u8], key: str) -> str {
+    let .Ok(q) = (try std.text.from_utf8_slice(raw_query)) else { return "" }
+    for pair in q.split("&") {
+        let .Ok(eq) = (try pair.find("=")) else { continue }
+        let kv: view str = pair[0..eq]
+        if kv.to_owned() == key {
+            let vv: view str = pair[eq + 1..]
+            let dec = ""
+            std.enc.push_percent_decode_form_lossy(mut dec, vv.to_owned())
+            return dec
+        }
+    }
+    ""
+}
+
+@derive(std.Json, Eq)
+pub struct HealthBody {
+    pub ok: bool = true
+    pub name: str = "marrow"
+    pub version: str = "0.1.0"
+    pub plugins: Vec<str> = []
+}
+
+/// Marrow HTTP application serving Docs, optional Collab views, optional TPS views, and REST JSON API.
+pub layer MarrowApp: http.App needs { SiteEnv, std.sys.Fs, marrow.collab.CollabStore, marrow.tps.TpsStore } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_HOME)?
+        b.add(.Get, "/docs", ROUTE_DOCS_ROOT)?
+        b.add(.Get, "/docs/{slug}", ROUTE_DOCS_SLUG)?
+        b.add(.Get, "/kanban", ROUTE_KANBAN)?
+        b.add(.Get, "/chat", ROUTE_CHAT)?
+        b.add(.Get, "/council", ROUTE_COUNCIL)?
+        b.add(.Get, "/memory", ROUTE_MEMORY)?
+        b.add(.Get, "/tps", ROUTE_TPS)?
+        b.add(.Get, "/assets/marrow.css", ROUTE_CSS)?
+        b.add(.Get, "/assets/marrow.js", ROUTE_JS)?
+        b.add(.Get, "/api/v1/health", ROUTE_API_HEALTH)?
+        b.add(.Get, "/api/v1/tasks", ROUTE_API_TASKS)?
+        b.add(.Get, "/api/v1/chat", ROUTE_API_CHAT)?
+        b.add(.Get, "/api/v1/council", ROUTE_API_COUNCIL)?
+        b.add(.Get, "/api/v1/memory", ROUTE_API_MEMORY)?
+        b.add(.Get, "/api/v1/tps/kaizen", ROUTE_API_KAIZEN)?
+        b.add(.Get, "/api/v1/tps/andon", ROUTE_API_ANDON)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let root = SiteEnv.root()
+        let cfg = SiteEnv.config()
+        match req.route_id() {
+            ROUTE_HOME => page_home(root, cfg)
+            ROUTE_DOCS_ROOT => page_docs(root, cfg, "")
+            ROUTE_DOCS_SLUG => page_docs(root, cfg, req.param(0) ?? "")
+            ROUTE_KANBAN => page_kanban(cfg)
+            ROUTE_CHAT => page_chat(cfg, qparam(req.query(), "channel"))
+            ROUTE_COUNCIL => page_council(cfg)
+            ROUTE_MEMORY => page_memory(cfg)
+            ROUTE_TPS => page_tps(cfg)
+            ROUTE_CSS => http.Response.text(200, MARROW_CSS.clone()).with_content_type("text/css; charset=utf-8")
+            ROUTE_JS => http.Response.text(200, MARROW_JS.clone()).with_content_type("application/javascript; charset=utf-8")
+            ROUTE_API_HEALTH => http.Response.json<HealthBody>(200, HealthBody { plugins: cfg.plugins })
+            ROUTE_API_TASKS => {
+                if !has_plugin(cfg, "collab") { return http.Response.text(404, "collab plugin disabled") }
+                let board = qparam(req.query(), "board")
+                let tasks = (try marrow.collab.CollabStore.list_tasks(board)).ok() ?? []
+                http.Response.json<Vec<marrow.collab.KanbanCard>>(200, tasks)
+            }
+            ROUTE_API_CHAT => {
+                if !has_plugin(cfg, "collab") { return http.Response.text(404, "collab plugin disabled") }
+                let ch = qparam(req.query(), "channel")
+                let msgs = (try marrow.collab.CollabStore.list_chat(if ch.is_empty() { "general" } else { ch })).ok() ?? []
+                http.Response.json<Vec<marrow.collab.ChatMessage>>(200, msgs)
+            }
+            ROUTE_API_COUNCIL => {
+                if !has_plugin(cfg, "collab") { return http.Response.text(404, "collab plugin disabled") }
+                let list = (try marrow.collab.CollabStore.list_councils()).ok() ?? []
+                http.Response.json<Vec<marrow.collab.CouncilSession>>(200, list)
+            }
+            ROUTE_API_MEMORY => {
+                if !has_plugin(cfg, "collab") { return http.Response.text(404, "collab plugin disabled") }
+                let items = (try marrow.collab.CollabStore.list_memory("all", "all")).ok() ?? []
+                http.Response.json<Vec<marrow.collab.MemoryEntry>>(200, items)
+            }
+            ROUTE_API_KAIZEN => {
+                if !has_plugin(cfg, "tps") { return http.Response.text(404, "tps plugin disabled") }
+                match (try marrow.tps.TpsStore.kaizen_digest(cfg.tps)) {
+                    .Ok(d) => http.Response.json<marrow.tps.KaizenDigest>(200, d)
+                    .Err(e) => http.Response.text(500, "$e")
+                }
+            }
+            ROUTE_API_ANDON => {
+                if !has_plugin(cfg, "tps") { return http.Response.text(404, "tps plugin disabled") }
+                let list = (try marrow.tps.TpsStore.list_andons(true)).ok() ?? []
+                http.Response.json<Vec<marrow.tps.AndonEvent>>(200, list)
+            }
+            _ => http.Response.text(404, "not found")
+        }
+    }
+}

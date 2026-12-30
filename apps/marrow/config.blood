@@ -1,0 +1,79 @@
+namespace marrow.app
+
+/// Parsed `marrow.toml` configuration driving core docs and optional add-ons.
+@derive(std.Json, Eq)
+pub struct MarrowConfig {
+    pub title: str = "Marrow Docs"
+    pub version: str = "0.1.0"
+    pub url: str = "http://127.0.0.1:3000"
+    pub docs_dir: str = "docs"
+    pub out_dir: str = "dist"
+    pub db_path: str = ".marrow/marrow.db"
+    pub plugins: Vec<str> = ["collab", "tps"]
+    pub tps: marrow.tps.TpsConfig = marrow.tps.TpsConfig {}
+}
+
+/// Returns true if an optional plugin (`"collab"` or `"tps"`) is enabled in config.
+pub fn has_plugin(cfg: MarrowConfig, name: str) -> bool {
+    cfg.plugins.contains(name)
+}
+
+/// Parses `marrow.toml` text into a `MarrowConfig` (defaults cleanly when keys are omitted).
+pub fn parse_config(raw: str) -> MarrowConfig {
+    let entries = marrow.mdx.parse_toml_entries(raw)
+    let cfg = MarrowConfig {}
+    for e in move entries {
+        match e.key {
+            "site.title" => { if !e.value.is_empty() { cfg.title = e.value } }
+            "site.version" => { if !e.value.is_empty() { cfg.version = e.value } }
+            "site.url" => { if !e.value.is_empty() { cfg.url = e.value } }
+            "site.docs_dir" => { if !e.value.is_empty() { cfg.docs_dir = e.value } }
+            "site.out_dir" => { if !e.value.is_empty() { cfg.out_dir = e.value } }
+            "site.db_path" => { if !e.value.is_empty() { cfg.db_path = e.value } }
+            "plugins.enabled" => {
+                if e.is_list {
+                    cfg.plugins = e.items
+                } else if !e.value.is_empty() {
+                    cfg.plugins = [e.value]
+                }
+            }
+            "plugins.tps.wip_limit_per_agent" => {
+                if (try std.num.parse_u64(e.value)).ok() is .Some(v) { cfg.tps.wip_limit_per_agent = v }
+            }
+            "plugins.tps.wip_limit_in_progress" => {
+                if (try std.num.parse_u64(e.value)).ok() is .Some(v) { cfg.tps.wip_limit_in_progress = v }
+            }
+            "plugins.tps.poka_yoke_threshold" => {
+                if (try std.num.parse_u64(e.value)).ok() is .Some(v) { cfg.tps.poka_yoke_threshold = v.to_i64() }
+            }
+            "plugins.tps.five_s_min_score" => {
+                if (try std.num.parse_u64(e.value)).ok() is .Some(v) { cfg.tps.five_s_min_score = v }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// Loads `marrow.toml` from `root` if present, otherwise returns defaults.
+pub fn load_config(root: str) -> MarrowConfig needs { std.sys.Fs } {
+    let p = std.path.join(root, "marrow.toml")
+    if (std.sys.Fs.exists(p) ?? false) {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+        if raw_opt is .Some(raw) {
+            return parse_config(raw)
+        }
+    }
+    MarrowConfig {}
+}
+
+/// Builds `MdxOptions` aligned with enabled add-ons.
+pub fn mdx_options(cfg: MarrowConfig) -> marrow.mdx.MdxOptions {
+    marrow.mdx.MdxOptions {
+        site_title: cfg.title.clone(),
+        site_version: cfg.version.clone(),
+        enable_collab: has_plugin(cfg, "collab"),
+        enable_tps: has_plugin(cfg, "tps"),
+        partials: [],
+    }
+}

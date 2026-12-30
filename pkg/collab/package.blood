@@ -1,0 +1,11 @@
+/// Optional Marrow collaboration add-on: hybrid SQLite WAL + MDX Kanban, Chat Boards, blind-round Agent Council, and Learnings/Mistakes memory.
+Package {
+    name: "marrow.collab"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "marrow.mdx" }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+}

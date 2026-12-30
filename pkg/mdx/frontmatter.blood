@@ -1,0 +1,252 @@
+namespace marrow.mdx
+
+/// Strips matching outer single or double quotes from a string value.
+pub fn unquote(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let v: view str = t[1..t.len() - 1]
+            return v.to_owned()
+        }
+    }
+    t
+}
+
+/// Parses an inline list like `["a", "b", "c"]` or `[a, b]` into a `Vec<str>`.
+pub fn parse_inline_list(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    if t.len() < 2 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']' {
+        return []
+    }
+    let inner_view: view str = t[1..t.len() - 1]
+    let inner = inner_view.to_owned().trim()
+    if inner.is_empty() { return [] }
+    let out: Vec<str> = []
+    let buf = ""
+    let in_str: bool = false
+    let quote_ch: u8 = '"'
+    let i: u64 = 0
+    let n = inner.len()
+    while i < n {
+        let b = inner.byte(i)
+        if in_str {
+            if b == '\\' && i + 1 < n {
+                buf.push(inner[i + 1..i + 2])
+                i += 2
+                continue
+            }
+            if b == quote_ch {
+                in_str = false
+            } else {
+                buf.push(inner[i..i + 1])
+            }
+        } else {
+            if b == '"' || b == '\'' {
+                in_str = true
+                quote_ch = b
+            } else if b == ',' {
+                let item = buf.trim()
+                if !item.is_empty() { out.push(item) }
+                buf = ""
+            } else {
+                buf.push(inner[i..i + 1])
+            }
+        }
+        i += 1
+    }
+    let last_item = buf.trim()
+    if !last_item.is_empty() { out.push(last_item) }
+    out
+}
+
+/// Parses a YAML-subset `--- ... ---` frontmatter block at the start of `src`.
+pub fn parse_frontmatter(src: str) -> Frontmatter {
+    let norm = src.replace("\r\n", "\n")
+    let start_pos: u64 = 0
+    // Skip UTF-8 BOM if present
+    if norm.len() >= 3 && norm.byte(0) == 0xEF && norm.byte(1) == 0xBB && norm.byte(2) == 0xBF {
+        start_pos = 3
+    }
+    let rest_view: view str = norm[start_pos..]
+    let rest = rest_view.to_owned()
+    if !rest.starts_with("---\n") && rest != "---" {
+        return Frontmatter { entries: [], body_offset: 0 }
+    }
+    let search_from: u64 = start_pos + 4
+    let close_at: u64 = 0
+    let found_close: bool = false
+    let pos = search_from
+    let n = norm.len()
+    while pos < n {
+        let nl = try norm.find_from("\n", pos)
+        let line_end = match nl {
+            .Ok(at) => at
+            .Err(_) => n
+        }
+        let lv: view str = norm[pos..line_end]
+        let line = lv.to_owned().trim()
+        if line == "---" {
+            close_at = pos
+            found_close = true
+            break
+        }
+        if line_end >= n { break }
+        pos = line_end + 1
+    }
+    if !found_close {
+        return Frontmatter { entries: [], body_offset: 0 }
+    }
+    let block_view: view str = norm[search_from..close_at]
+    let block = block_view.to_owned()
+    let after_close = match (try norm.find_from("\n", close_at)) {
+        .Ok(at) => at + 1
+        .Err(_) => n
+    }
+
+    let entries: Vec<FmEntry> = []
+    let lines = block.split("\n")
+    let current_list_key = ""
+    let current_list_items: Vec<str> = []
+
+    for raw_line in lines {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        if trimmed.starts_with("- ") && !current_list_key.is_empty() {
+            let item_v: view str = trimmed[2..]
+            current_list_items.push(unquote(item_v.to_owned()))
+            continue
+        }
+        if !current_list_key.is_empty() {
+            entries.push(FmEntry {
+                key: current_list_key.clone(),
+                value: "",
+                items: current_list_items.clone(),
+                is_list: true,
+            })
+            current_list_key = ""
+            current_list_items = []
+        }
+        let colon = try trimmed.find(":")
+        let .Ok(cpos) = colon else { continue }
+        let kv: view str = trimmed[0..cpos]
+        let key = kv.to_owned().trim()
+        let vv: view str = trimmed[cpos + 1..]
+        let val = vv.to_owned().trim()
+        if key.is_empty() { continue }
+        if val.is_empty() {
+            current_list_key = key
+            current_list_items = []
+        } else if val.starts_with("[") && val.ends_with("]") {
+            entries.push(FmEntry {
+                key,
+                value: "",
+                items: parse_inline_list(val),
+                is_list: true,
+            })
+        } else {
+            entries.push(FmEntry {
+                key,
+                value: unquote(val),
+                items: [],
+                is_list: false,
+            })
+        }
+    }
+    if !current_list_key.is_empty() {
+        entries.push(FmEntry {
+            key: current_list_key,
+            value: "",
+            items: current_list_items,
+            is_list: true,
+        })
+    }
+    Frontmatter { entries, body_offset: after_close }
+}
+
+/// Converts a heading string into a URL-safe anchor slug.
+pub fn slugify(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text.trim())
+    let out = ""
+    let prev_dash = true
+    let n = lower.len()
+    let i: u64 = 0
+    while i < n {
+        let b = lower.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            out.push(lower[i..i + 1])
+            prev_dash = false
+        } else if !prev_dash && (b == ' ' || b == '-' || b == '_' || b == '/' || b == '.') {
+            out.push("-")
+            prev_dash = true
+        }
+        i += 1
+    }
+    while out.ends_with("-") {
+        let end = out.len() - 1
+        let v: view str = out[0..end]
+        out = v.to_owned()
+    }
+    if out.is_empty() { "section" } else { out }
+}
+
+/// Parses a `key=value` TOML-subset document into flat `"section.key"` frontmatter entries.
+pub fn parse_toml_entries(src: str) -> Vec<FmEntry> {
+    let norm = src.replace("\r\n", "\n")
+    let out: Vec<FmEntry> = []
+    let section = ""
+    for raw_line in norm.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let sv: view str = line[1..line.len() - 1]
+            section = sv.to_owned().trim()
+            continue
+        }
+        let eq = try line.find("=")
+        let .Ok(epos) = eq else { continue }
+        let kv: view str = line[0..epos]
+        let k = kv.to_owned().trim()
+        let vv: view str = line[epos + 1..]
+        let v = vv.to_owned().trim()
+        let full_key = if section.is_empty() { k } else { "$section.$k" }
+        if v.starts_with("[") && v.ends_with("]") {
+            out.push(FmEntry { key: full_key, value: "", items: parse_inline_list(v), is_list: true })
+        } else {
+            // Strip trailing inline comment outside quotes
+            let clean_v = v.clone()
+            if !v.starts_with("\"") && !v.starts_with("'") {
+                if (try v.find("#")) is .Ok(hpos) {
+                    let cv: view str = v[0..hpos]
+                    clean_v = cv.to_owned().trim()
+                }
+            }
+            out.push(FmEntry { key: full_key, value: unquote(clean_v), items: [], is_list: false })
+        }
+    }
+    out
+}
+
+/// Counts approximate whitespace-separated words in text.
+pub fn count_words(text: str) -> u64 {
+    let count: u64 = 0
+    let in_word = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        let ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if ws {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            count += 1
+        }
+        i += 1
+    }
+    count
+}

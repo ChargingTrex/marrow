@@ -1,0 +1,222 @@
+namespace marrow.mdx
+
+/// A single frontmatter key-value entry supporting scalars and string lists.
+@derive(std.Json, Eq)
+pub struct FmEntry {
+    pub key: str = ""
+    pub value: str = ""
+    pub items: Vec<str> = []
+    pub is_list: bool = false
+}
+
+/// Parsed YAML-subset frontmatter block from the top of an `.md` or `.mdx` document.
+@derive(std.Json, Eq)
+pub struct Frontmatter {
+    pub entries: Vec<FmEntry> = []
+    pub body_offset: u64 = 0
+}
+
+/// A table-of-contents heading extracted during MDX compilation.
+@derive(std.Json, Eq)
+pub struct TocEntry {
+    pub level: u64 = 2
+    pub text: str = ""
+    pub id: str = ""
+}
+
+/// An internal or external link found in the document body.
+@derive(std.Json, Eq)
+pub struct LinkRef {
+    pub target: str = ""
+    pub line: u64 = 1
+}
+
+/// A single prop on a JSX/MDX component tag.
+@derive(std.Json, Eq)
+pub struct MdxProp {
+    pub name: str = ""
+    pub value: str = ""
+    pub items: Vec<str> = []
+    pub is_bool: bool = false
+    pub is_expr: bool = false
+    pub is_list: bool = false
+}
+
+/// Reference binding an `.mdx` page to a real code symbol for drift detection.
+@derive(std.Json, Eq)
+pub struct SymbolRef {
+    pub file: str = ""
+    pub symbol: str = ""
+    pub expected_params: i64 = -1
+    pub line: u64 = 1
+}
+
+/// Parsed `import Alias from "./path.mdx"` statement.
+@derive(std.Json, Eq)
+pub struct MdxImport {
+    pub alias: str = ""
+    pub path: str = ""
+}
+
+/// Parsed `export const name = value` statement.
+@derive(std.Json, Eq)
+pub struct MdxExport {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+/// Diagnostic emitted by the MDX parser, prop validator, or verifier.
+@derive(std.Json, Eq)
+pub struct MdxDiagnostic {
+    pub severity: str = "error"
+    pub code: str = ""
+    pub message: str = ""
+    pub line: u64 = 1
+}
+
+/// Metadata parsed from a fenced code block info string.
+@derive(std.Json, Eq)
+pub struct CodeFenceMeta {
+    pub lang: str = ""
+    pub title: str = ""
+    pub show_line_numbers: bool = false
+    pub highlight_lines: Vec<u64> = []
+    pub is_check: bool = false
+}
+
+/// A custom `.mdx` partial/component available for transclusion.
+@derive(std.Json, Eq)
+pub struct PartialDef {
+    pub name: str = ""
+    pub body: str = ""
+}
+
+/// Compiled MDX document with HTML, metadata, extracted bindings, and diagnostics.
+@derive(std.Json, Eq)
+pub struct MdxDoc {
+    pub title: str = ""
+    pub description: str = ""
+    pub frontmatter: Frontmatter = Frontmatter {}
+    pub html: str = ""
+    pub plain_text: str = ""
+    pub toc: Vec<TocEntry> = []
+    pub links: Vec<LinkRef> = []
+    pub symbol_refs: Vec<SymbolRef> = []
+    pub imports: Vec<MdxImport> = []
+    pub exports: Vec<MdxExport> = []
+    pub components_used: Vec<str> = []
+    pub diagnostics: Vec<MdxDiagnostic> = []
+    pub reading_minutes: u64 = 1
+    pub word_count: u64 = 0
+}
+
+/// Parsed Kanban card extracted from an inline `<KanbanBoard>` in `.mdx`.
+@derive(std.Json, Eq)
+pub struct ParsedKanbanCard {
+    pub id: str = ""
+    pub title: str = ""
+    pub column_id: str = "todo"
+    pub priority: str = "medium"
+    pub owner: str = ""
+    pub worktree: str = ""
+    pub files: Vec<str> = []
+    pub gates: Vec<str> = []
+    pub depends_on: Vec<str> = []
+    pub body: str = ""
+}
+
+/// Compilation options controlling site context and enabled add-on component sets.
+@derive(std.Json, Eq)
+pub struct MdxOptions {
+    pub site_title: str = "Marrow"
+    pub site_version: str = "0.1.0"
+    pub enable_collab: bool = true
+    pub enable_tps: bool = true
+    pub partials: Vec<PartialDef> = []
+}
+
+/// A symbol extracted from a Blood/Rust/JS/TS/Python/Go source file.
+@derive(std.Json, Eq)
+pub struct CodeSymbol {
+    pub name: str = ""
+    pub kind: str = ""
+    pub is_pub: bool = false
+    pub line: u64 = 1
+    pub param_count: i64 = -1
+    pub mut_params: Vec<u64> = []
+    pub signature: str = ""
+}
+
+/// Result of checking a `<SymbolRef>` against real source text.
+@derive(std.Json, Eq)
+pub struct SymbolCheckResult {
+    pub ok: bool = true
+    pub code: str = ""
+    pub message: str = ""
+    pub signature: str = ""
+    pub line: u64 = 0
+}
+
+/// Looks up a scalar frontmatter value by key.
+pub fn fm_get(fm: Frontmatter, key: str) -> str {
+    for e in fm.entries {
+        if e.key == key {
+            if !e.value.is_empty() { return e.value.clone() }
+            if !e.items.is_empty() { return std.text.join(e.items.clone(), ", ") }
+            return ""
+        }
+    }
+    ""
+}
+
+/// Looks up a list frontmatter value by key.
+pub fn fm_get_list(fm: Frontmatter, key: str) -> Vec<str> {
+    for e in fm.entries {
+        if e.key == key {
+            if e.is_list { return e.items.clone() }
+            if !e.value.is_empty() { return [e.value.clone()] }
+            return []
+        }
+    }
+    []
+}
+
+/// Looks up a string prop value by name.
+pub fn prop_get(props: Vec<MdxProp>, name: str) -> str {
+    for p in props {
+        if p.name == name { return p.value.clone() }
+    }
+    ""
+}
+
+/// Returns true if a boolean prop is present and not explicitly `"false"`.
+pub fn prop_bool(props: Vec<MdxProp>, name: str) -> bool {
+    for p in props {
+        if p.name == name {
+            if p.is_bool { return true }
+            let low = std.text.ascii_lower_str(p.value.trim())
+            return low == "true" || low == "1" || low == "yes"
+        }
+    }
+    false
+}
+
+/// Looks up a list prop value by name.
+pub fn prop_list(props: Vec<MdxProp>, name: str) -> Vec<str> {
+    for p in props {
+        if p.name == name {
+            if p.is_list { return p.items.clone() }
+            if !p.value.is_empty() { return [p.value.clone()] }
+            return []
+        }
+    }
+    []
+}
+
+/// Returns true if a prop with `name` exists on the tag.
+pub fn prop_has(props: Vec<MdxProp>, name: str) -> bool {
+    for p in props {
+        if p.name == name { return true }
+    }
+    false
+}

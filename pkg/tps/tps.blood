@@ -1,0 +1,511 @@
+namespace marrow.tps
+
+@derive(sql.Row)
+priv struct AndonRow {
+    pub id: i64
+    pub target_task: str
+    pub pulled_by: str
+    pub severity: str
+    pub reason: str
+    pub evidence: str
+    pub status: str
+    pub resolution: str
+    pub created_at: str
+    pub resolved_at: str
+}
+
+@derive(sql.Row)
+priv struct RcaRow {
+    pub id: str
+    pub title: str
+    pub trigger: str
+    pub severity: str
+    pub status: str
+    pub whys_json: str
+    pub fishbone_json: str
+    pub countermeasures_json: str
+    pub linked_mistakes_json: str
+    pub verify_metric: str
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct FiveSRow {
+    pub score: i64
+    pub seiri_score: i64
+    pub seiton_score: i64
+    pub seiso_score: i64
+    pub seiketsu_score: i64
+    pub shitsuke_score: i64
+    pub passed: i64
+    pub findings_json: str
+    pub audited_at: str
+}
+
+priv fn db_err(e: sql.Error) -> TpsError {
+    TpsError.Database { message: "$e" }
+}
+
+priv fn col_err(e: marrow.collab.CollabError) -> TpsError {
+    TpsError.Collab { message: "$e" }
+}
+
+priv fn now_rfc() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Checks WIP limits (global, per-agent, and overlapping file scopes) before starting a card.
+pub fn evaluate_wip(tasks: Vec<marrow.collab.KanbanCard>, target: marrow.collab.KanbanCard, agent: str, cfg: TpsConfig) -> WipCheck {
+    let global_wip: u64 = 0
+    let agent_wip: u64 = 0
+    let overlap_task = ""
+    for t in tasks {
+        if t.id == target.id { continue }
+        if t.column_id == "in_progress" || t.column_id == "review" {
+            global_wip += 1
+            if !agent.is_empty() && t.owner == agent {
+                agent_wip += 1
+            }
+            if overlap_task.is_empty() {
+                for f1 in target.files {
+                    for f2 in t.files {
+                        if f1 == f2 || marrow.mdx.glob_match(f1, f2) || marrow.mdx.glob_match(f2, f1) {
+                            overlap_task = t.id.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !overlap_task.is_empty() {
+        return WipCheck {
+            ok: false, global_wip, agent_wip, overlap_task: overlap_task.clone(),
+            message: "File-scope overlap with active task $overlap_task — finish or sequence it first (TPS WIP rule)",
+        }
+    }
+    if global_wip >= cfg.wip_limit_in_progress {
+        return WipCheck {
+            ok: false, global_wip, agent_wip, overlap_task: "",
+            message: "Global WIP limit reached ($global_wip/${cfg.wip_limit_in_progress})",
+        }
+    }
+    if !agent.is_empty() && agent_wip >= cfg.wip_limit_per_agent {
+        return WipCheck {
+            ok: false, global_wip, agent_wip, overlap_task: "",
+            message: "Agent '$agent' WIP limit reached ($agent_wip/${cfg.wip_limit_per_agent})",
+        }
+    }
+    WipCheck { ok: true, global_wip, agent_wip, overlap_task: "", message: "OK" }
+}
+
+/// Evaluates the 5S workspace hygiene score across Seiri, Seiton, Seiso, Seiketsu, and Shitsuke.
+pub fn compute_5s_report(
+    tasks: Vec<marrow.collab.KanbanCard>,
+    memory: Vec<marrow.collab.MemoryEntry>,
+    active_andons: u64,
+    dead_symbol_refs: u64,
+    broken_links: u64,
+    cfg: TpsConfig,
+    audited_at: str,
+) -> FiveSReport {
+    let seiri: u64 = 20
+    let seiton: u64 = 20
+    let seiso: u64 = 20
+    let seiketsu: u64 = 20
+    let shitsuke: u64 = 20
+    let findings: Vec<FiveSFinding> = []
+
+    // Seiri (Sort): stale/dead symbol references & obsolete items
+    if dead_symbol_refs > 0 {
+        let pen = if dead_symbol_refs * 5 > 15 { 15 } else { dead_symbol_refs * 5 }
+        seiri -= pen
+        findings.push(FiveSFinding {
+            pillar: "Seiri", severity: "error", target: "docs",
+            message: "$dead_symbol_refs stale or missing <SymbolRef> binding(s) found",
+        })
+    }
+
+    // Seiton (Set in Order): cards without file globs / scopes
+    let unscoped: u64 = 0
+    for t in tasks {
+        if t.column_id != "done" && t.files.is_empty() { unscoped += 1 }
+    }
+    if unscoped > 0 {
+        let pen = if unscoped * 3 > 12 { 12 } else { unscoped * 3 }
+        seiton -= pen
+        findings.push(FiveSFinding {
+            pillar: "Seiton", severity: "warning", target: "kanban",
+            message: "$unscoped active task(s) have no declared `files` scope",
+        })
+    }
+
+    // Seiso (Shine): broken links & active Andon stops
+    if broken_links > 0 {
+        let pen = if broken_links * 4 > 14 { 14 } else { broken_links * 4 }
+        seiso -= pen
+        findings.push(FiveSFinding {
+            pillar: "Seiso", severity: "error", target: "docs",
+            message: "$broken_links broken internal link(s) detected",
+        })
+    }
+    if active_andons > 0 {
+        let pen = if active_andons * 5 > 15 { 15 } else { active_andons * 5 }
+        seiso = if seiso > pen { seiso - pen } else { 0 }
+        findings.push(FiveSFinding {
+            pillar: "Seiso", severity: "error", target: "andon",
+            message: "$active_andons active Andon stop(s) unresolved",
+        })
+    }
+
+    // Seiketsu (Standardize): active tasks missing Definition-of-Done gates
+    let ungated: u64 = 0
+    for t in tasks {
+        if t.column_id != "done" && t.gates.is_empty() { ungated += 1 }
+    }
+    if ungated > 0 {
+        let pen = if ungated * 3 > 12 { 12 } else { ungated * 3 }
+        seiketsu -= pen
+        findings.push(FiveSFinding {
+            pillar: "Seiketsu", severity: "warning", target: "kanban",
+            message: "$ungated active task(s) lack automated DoD `gates`",
+        })
+    }
+
+    // Shitsuke (Sustain): repeated un-graduated mistakes (Poka-Yoke backlog)
+    let repeat_mistakes: u64 = 0
+    for m in memory {
+        if m.kind == "mistake" && m.status == "active" && m.hits >= cfg.poka_yoke_threshold {
+            repeat_mistakes += 1
+        }
+    }
+    if repeat_mistakes > 0 {
+        let pen = if repeat_mistakes * 5 > 15 { 15 } else { repeat_mistakes * 5 }
+        shitsuke -= pen
+        findings.push(FiveSFinding {
+            pillar: "Shitsuke", severity: "warning", target: "memory",
+            message: "$repeat_mistakes recurring mistake(s) hit threshold (${cfg.poka_yoke_threshold}) — graduate to Poka-Yoke gate",
+        })
+    }
+
+    let score = seiri + seiton + seiso + seiketsu + shitsuke
+    FiveSReport {
+        score,
+        seiri_score: seiri,
+        seiton_score: seiton,
+        seiso_score: seiso,
+        seiketsu_score: seiketsu,
+        shitsuke_score: shitsuke,
+        passed: score >= cfg.five_s_min_score,
+        findings,
+        audited_at: audited_at.clone(),
+    }
+}
+
+/// Renders an RCA record (5 Whys + Fishbone + A3 countermeasures) into clean `.mdx`.
+pub fn export_rca_mdx(rca: RcaRecord) -> str {
+    let title_esc = rca.title.replace("\"", "\\\"")
+    let out = "---\nrca_id: \"${rca.id}\"\ntrigger: \"${rca.trigger}\"\nseverity: \"${rca.severity}\"\nstatus: \"${rca.status}\"\n---\n\n"
+    out.push("<RootCause id=\"${rca.id}\" title=\"$title_esc\">\n")
+    for fb in rca.fishbone {
+        let c_esc = fb.cause.replace("\"", "\\\"")
+        out.push("  <Fishbone category=\"${fb.category}\" cause=\"$c_esc\" />\n")
+    }
+    if !rca.whys.is_empty() {
+        out.push("\n  <FiveWhys>\n")
+        for w in rca.whys {
+            out.push("    <Why n={${w.level}}>${w.statement}</Why>\n")
+        }
+        out.push("  </FiveWhys>\n")
+    }
+    if !rca.countermeasures.is_empty() {
+        out.push("\n  <Countermeasures>\n")
+        for cm in rca.countermeasures {
+            out.push("    - $cm\n")
+        }
+        out.push("  </Countermeasures>\n")
+    }
+    out.push("</RootCause>\n")
+    out
+}
+
+/// Optional TPS & 5S plugin service backed by SQLite WAL.
+pub service TpsStore {
+    fn init_schema() fails { TpsError };
+    fn pull_andon(target_task: str, pulled_by: str, severity: str, reason: str, evidence: str) -> AndonEvent fails { TpsError };
+    fn resolve_andon(id: i64, actor: str, resolution: str) -> AndonEvent fails { TpsError };
+    fn list_andons(only_active: bool) -> Vec<AndonEvent> fails { TpsError };
+    fn save_rca(rca: RcaRecord) -> RcaRecord fails { TpsError };
+    fn list_rcas() -> Vec<RcaRecord> fails { TpsError };
+    fn record_5s_audit(dead_symbol_refs: u64, broken_links: u64, cfg: TpsConfig) -> FiveSReport fails { TpsError };
+    fn latest_5s_audit() -> Option<FiveSReport> fails { TpsError };
+    fn kaizen_digest(cfg: TpsConfig) -> KaizenDigest fails { TpsError };
+}
+
+priv fn query_andons(only_active: bool) -> Vec<AndonEvent> needs { sql.Db } fails { TpsError } {
+    let rows = if only_active {
+        try {
+            sql.query_as<AndonRow>(
+                "SELECT id, target_task, pulled_by, severity, reason, evidence, status, resolution, created_at, resolved_at FROM andon_events WHERE status = 'active' ORDER BY id DESC",
+                [],
+            )?
+        } catch { e => fail db_err(e) }
+    } else {
+        try {
+            sql.query_as<AndonRow>(
+                "SELECT id, target_task, pulled_by, severity, reason, evidence, status, resolution, created_at, resolved_at FROM andon_events ORDER BY id DESC",
+                [],
+            )?
+        } catch { e => fail db_err(e) }
+    }
+    let out: Vec<AndonEvent> = []
+    for r in move rows {
+        out.push(AndonEvent {
+            id: r.id, target_task: r.target_task, pulled_by: r.pulled_by, severity: r.severity,
+            reason: r.reason, evidence: r.evidence, status: r.status, resolution: r.resolution,
+            created_at: r.created_at, resolved_at: r.resolved_at,
+        })
+    }
+    out
+}
+
+priv fn query_rcas() -> Vec<RcaRecord> needs { sql.Db } fails { TpsError } {
+    let rows = try {
+        sql.query_as<RcaRow>(
+            "SELECT id, title, trigger, severity, status, whys_json, fishbone_json, countermeasures_json, linked_mistakes_json, verify_metric, created_at FROM rca_records ORDER BY created_at DESC, id DESC",
+            [],
+        )?
+    } catch { e => fail db_err(e) }
+    let out: Vec<RcaRecord> = []
+    for r in move rows {
+        out.push(RcaRecord {
+            id: r.id, title: r.title, trigger: r.trigger, severity: r.severity, status: r.status,
+            whys: (try std.json.decode<Vec<WhyStep>>(r.whys_json)).ok() ?? [],
+            fishbone: (try std.json.decode<Vec<FishboneItem>>(r.fishbone_json)).ok() ?? [],
+            countermeasures: (try std.json.decode<Vec<str>>(r.countermeasures_json)).ok() ?? [],
+            linked_mistakes: (try std.json.decode<Vec<str>>(r.linked_mistakes_json)).ok() ?? [],
+            verify_metric: r.verify_metric,
+            created_at: r.created_at,
+        })
+    }
+    out
+}
+
+priv fn query_latest_5s() -> Option<FiveSReport> needs { sql.Db } fails { TpsError } {
+    let row_opt = try {
+        sql.query_opt<FiveSRow>(
+            "SELECT score, seiri_score, seiton_score, seiso_score, seiketsu_score, shitsuke_score, passed, findings_json, audited_at FROM five_s_audits ORDER BY id DESC LIMIT 1",
+            [],
+        )?
+    } catch { e => fail db_err(e) }
+    match row_opt {
+        .None => .None
+        .Some(r) => .Some(FiveSReport {
+            score: if r.score < 0 { 0 } else { r.score.to_u64() },
+            seiri_score: if r.seiri_score < 0 { 0 } else { r.seiri_score.to_u64() },
+            seiton_score: if r.seiton_score < 0 { 0 } else { r.seiton_score.to_u64() },
+            seiso_score: if r.seiso_score < 0 { 0 } else { r.seiso_score.to_u64() },
+            seiketsu_score: if r.seiketsu_score < 0 { 0 } else { r.seiketsu_score.to_u64() },
+            shitsuke_score: if r.shitsuke_score < 0 { 0 } else { r.shitsuke_score.to_u64() },
+            passed: r.passed != 0,
+            findings: (try std.json.decode<Vec<FiveSFinding>>(r.findings_json)).ok() ?? [],
+            audited_at: r.audited_at,
+        })
+    }
+}
+
+pub layer TpsStore.Sqlite: TpsStore needs { sql.Db, std.sys.Clock, marrow.collab.CollabStore } {
+    fn init_schema() fails { TpsError } {
+        let _ = try { sql.exec_script(TPS_SCHEMA_SQL)? } catch { e => fail db_err(e) }
+    }
+
+    fn pull_andon(target_task: str, pulled_by: str, severity: str, reason: str, evidence: str) -> AndonEvent fails { TpsError } {
+        if target_task.trim().is_empty() || reason.trim().is_empty() {
+            fail TpsError.InvalidInput { message: "andon requires target_task and reason" }
+        }
+        let ts = now_rfc()
+        // Freeze the target task inside collab store (and alert chat #andon)
+        let _ = try marrow.collab.CollabStore.set_task_frozen(target_task, true, pulled_by, "ANDON: $reason")
+        let _ = try marrow.collab.CollabStore.post_chat(
+            "andon", target_task, pulled_by, "tps-andon", "andon",
+            "ANDON STOP on `$target_task`: $reason", evidence,
+        )
+        let _ = try {
+            sql.exec(
+                "INSERT INTO andon_events (target_task, pulled_by, severity, reason, evidence, status, resolution, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, 'active', '', ?, '')",
+                [sql.text(target_task), sql.text(pulled_by), sql.text(severity), sql.text(reason), sql.text(evidence), sql.text(ts)],
+            )?
+        } catch { e => fail db_err(e) }
+        let rows = try {
+            sql.query_as<AndonRow>(
+                "SELECT id, target_task, pulled_by, severity, reason, evidence, status, resolution, created_at, resolved_at FROM andon_events ORDER BY id DESC LIMIT 1",
+                [],
+            )?
+        } catch { e => fail db_err(e) }
+        let out_ev = AndonEvent {}
+        for r in move rows {
+            out_ev = AndonEvent {
+                id: r.id, target_task: r.target_task, pulled_by: r.pulled_by, severity: r.severity,
+                reason: r.reason, evidence: r.evidence, status: r.status, resolution: r.resolution,
+                created_at: r.created_at, resolved_at: r.resolved_at,
+            }
+        }
+        out_ev
+    }
+
+    fn resolve_andon(id: i64, actor: str, resolution: str) -> AndonEvent fails { TpsError } {
+        let row_opt = try {
+            sql.query_opt<AndonRow>(
+                "SELECT id, target_task, pulled_by, severity, reason, evidence, status, resolution, created_at, resolved_at FROM andon_events WHERE id = ?",
+                [sql.int(id)],
+            )?
+        } catch { e => fail db_err(e) }
+        let .Some(existing) = row_opt else { fail TpsError.NotFound { id: "$id" } }
+        let ts = now_rfc()
+        let _ = try {
+            sql.exec(
+                "UPDATE andon_events SET status = 'resolved', resolution = ?, resolved_at = ? WHERE id = ?",
+                [sql.text(resolution), sql.text(ts), sql.int(id)],
+            )?
+        } catch { e => fail db_err(e) }
+        let _ = try marrow.collab.CollabStore.set_task_frozen(existing.target_task, false, actor, "ANDON resolved: $resolution")
+        AndonEvent {
+            id: existing.id, target_task: existing.target_task, pulled_by: existing.pulled_by,
+            severity: existing.severity, reason: existing.reason, evidence: existing.evidence,
+            status: "resolved", resolution: resolution.clone(), created_at: existing.created_at, resolved_at: ts,
+        }
+    }
+
+    fn list_andons(only_active: bool) -> Vec<AndonEvent> fails { TpsError } {
+        query_andons(only_active)?
+    }
+
+    fn save_rca(rca: RcaRecord) -> RcaRecord fails { TpsError } {
+        if rca.id.trim().is_empty() || rca.title.trim().is_empty() {
+            fail TpsError.InvalidInput { message: "RCA requires id and title" }
+        }
+        let ts = now_rfc()
+        let _ = try {
+            sql.exec(
+                """
+INSERT OR REPLACE INTO rca_records (
+    id, title, trigger, severity, status, whys_json, fishbone_json,
+    countermeasures_json, linked_mistakes_json, verify_metric, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+                [
+                    sql.text(rca.id.trim()),
+                    sql.text(rca.title.trim()),
+                    sql.text(rca.trigger),
+                    sql.text(if rca.severity.is_empty() { "high" } else { rca.severity.clone() }),
+                    sql.text(if rca.status.is_empty() { "open" } else { rca.status.clone() }),
+                    sql.text(std.json.encode<Vec<WhyStep>>(rca.whys)),
+                    sql.text(std.json.encode<Vec<FishboneItem>>(rca.fishbone)),
+                    sql.text(std.json.encode<Vec<str>>(rca.countermeasures)),
+                    sql.text(std.json.encode<Vec<str>>(rca.linked_mistakes)),
+                    sql.text(rca.verify_metric),
+                    sql.text(ts),
+                ],
+            )?
+        } catch { e => fail db_err(e) }
+        let saved = rca.clone()
+        saved.created_at = ts
+        saved
+    }
+
+    fn list_rcas() -> Vec<RcaRecord> fails { TpsError } {
+        query_rcas()?
+    }
+
+    fn record_5s_audit(dead_symbol_refs: u64, broken_links: u64, cfg: TpsConfig) -> FiveSReport fails { TpsError } {
+        let tasks = try { marrow.collab.CollabStore.list_tasks("all")? } catch { e => fail col_err(e) }
+        let memory = try { marrow.collab.CollabStore.list_memory("all", "active")? } catch { e => fail col_err(e) }
+        let active_andons = query_andons(true)?.len()
+        let report = compute_5s_report(tasks, memory, active_andons, dead_symbol_refs, broken_links, cfg, now_rfc())
+        let _ = try {
+            sql.exec(
+                """
+INSERT INTO five_s_audits (
+    score, seiri_score, seiton_score, seiso_score, seiketsu_score, shitsuke_score,
+    passed, findings_json, audited_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+                [
+                    sql.int(report.score.to_i64()),
+                    sql.int(report.seiri_score.to_i64()),
+                    sql.int(report.seiton_score.to_i64()),
+                    sql.int(report.seiso_score.to_i64()),
+                    sql.int(report.seiketsu_score.to_i64()),
+                    sql.int(report.shitsuke_score.to_i64()),
+                    sql.int(if report.passed { 1 } else { 0 }),
+                    sql.text(std.json.encode<Vec<FiveSFinding>>(report.findings)),
+                    sql.text(report.audited_at),
+                ],
+            )?
+        } catch { e => fail db_err(e) }
+        report
+    }
+
+    fn latest_5s_audit() -> Option<FiveSReport> fails { TpsError } {
+        query_latest_5s()?
+    }
+
+    fn kaizen_digest(cfg: TpsConfig) -> KaizenDigest fails { TpsError } {
+        let tasks = try { marrow.collab.CollabStore.list_tasks("all")? } catch { e => fail col_err(e) }
+        let mem = try { marrow.collab.CollabStore.list_memory("mistake", "active")? } catch { e => fail col_err(e) }
+        let all_andons = query_andons(false)?
+        let rcas = query_rcas()?
+        let done: u64 = 0
+        let vdone: u64 = 0
+        let bounces: i64 = 0
+        for t in tasks {
+            bounces += t.bounce_count
+            if t.column_id == "done" {
+                done += 1
+                if t.verified { vdone += 1 }
+            }
+        }
+        let active_andons: u64 = 0
+        for a in all_andons {
+            if a.status == "active" { active_andons += 1 }
+        }
+        let open_rcas: u64 = 0
+        for r in rcas {
+            if r.status != "verified" && r.status != "closed" { open_rcas += 1 }
+        }
+        let candidates: Vec<PokaYokeCandidate> = []
+        for m in move mem {
+            if m.hits >= cfg.poka_yoke_threshold {
+                candidates.push(PokaYokeCandidate {
+                    memory_id: m.id,
+                    title: m.title,
+                    hits: m.hits,
+                    severity: m.severity,
+                    applies_to: m.applies_to,
+                    suggested_rule: "Promote '${m.title}' into automated gate or marrow check rule",
+                })
+            }
+        }
+        let wastes: Vec<str> = []
+        if active_andons > 0 { wastes.push("$active_andons active Andon stop(s) blocking flow") }
+        if !candidates.is_empty() { wastes.push("${candidates.len()} recurring mistake(s) ready for Poka-Yoke automation") }
+        if bounces > 0 { wastes.push("$bounces task rework bounce(s) recorded") }
+        if open_rcas > 0 { wastes.push("$open_rcas open Root-Cause Analysis item(s) awaiting verification") }
+        let latest_5s = match query_latest_5s()? {
+            .Some(rep) => rep.score
+            .None => 100
+        }
+        let verified_pct = if done == 0 { 100 } else { (vdone * 100) / done }
+        KaizenDigest {
+            total_tasks: tasks.len(),
+            done_tasks: done,
+            verified_done_pct: verified_pct,
+            total_bounces: bounces,
+            active_andons,
+            total_andons: all_andons.len(),
+            open_rcas,
+            poka_yoke_candidates: candidates,
+            latest_5s_score: latest_5s,
+            top_wastes: wastes,
+        }
+    }
+}

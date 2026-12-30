@@ -1,0 +1,67 @@
+namespace marrow.tps
+
+test "evaluate_wip enforces global, per-agent, and file-scope overlap limits" {
+    let tasks: Vec<marrow.collab.KanbanCard> = [
+        marrow.collab.KanbanCard { id: "T-1", column_id: "in_progress", owner: "coder-1", files: ["pkg/glass/*"] },
+        marrow.collab.KanbanCard { id: "T-2", column_id: "in_progress", owner: "coder-1", files: ["pkg/island/*"] },
+    ]
+    let cfg = TpsConfig { wip_limit_per_agent: 2, wip_limit_in_progress: 4 }
+    let overlap = evaluate_wip(tasks, marrow.collab.KanbanCard { id: "T-3", files: ["pkg/glass/blur.blood"] }, "coder-2", cfg)
+    assert !overlap.ok
+    assert overlap.overlap_task == "T-1"
+
+    let agent_cap = evaluate_wip(tasks, marrow.collab.KanbanCard { id: "T-4", files: ["pkg/core/*"] }, "coder-1", cfg)
+    assert !agent_cap.ok
+
+    let allowed = evaluate_wip(tasks, marrow.collab.KanbanCard { id: "T-4", files: ["pkg/core/*"] }, "coder-2", cfg)
+    assert allowed.ok
+}
+
+test "andon freezes task, RCA exports MDX, 5S scores hygiene, and kaizen surfaces Poka-Yoke" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, marrow.collab.CollabStore.Sqlite, TpsStore.Sqlite } {
+        marrow.collab.CollabStore.init_schema()?
+        TpsStore.init_schema()?
+
+        let _ = marrow.collab.CollabStore.upsert_task(marrow.collab.KanbanCard {
+            id: "T-10", title: "Glass blur", files: ["pkg/glass/*"], gates: ["blood test"],
+        })?
+        let ev = TpsStore.pull_andon("T-10", "verifier", "high", "Snapshot drift", "diff=12%")?
+        assert ev.status == "active"
+        let frozen_task = marrow.collab.CollabStore.get_task("T-10")?
+        assert frozen_task.andon_frozen
+        let blocked = try marrow.collab.CollabStore.claim_task("T-10", "coder-1", "../wt")
+        assert blocked is .Err(_)
+
+        let _ = TpsStore.resolve_andon(ev.id, "human", "Updated golden baseline")?
+        let unfrozen = marrow.collab.CollabStore.get_task("T-10")?
+        assert !unfrozen.andon_frozen
+
+        // Record a mistake 3x -> triggers Poka-Yoke candidate
+        let m = marrow.collab.MemoryEntry {
+            id: "M-9", kind: "mistake", title: "Forgot mut", severity: "high", applies_to: ["pkg/glass/*"],
+        }
+        let _ = marrow.collab.CollabStore.record_memory(m.clone())?
+        let _ = marrow.collab.CollabStore.record_memory(m.clone())?
+        let _ = marrow.collab.CollabStore.record_memory(m)?
+
+        let rca = TpsStore.save_rca(RcaRecord {
+            id: "RCA-1", title: "Repeated mut failure", trigger: "andon:T-10",
+            whys: [WhyStep { level: 1, statement: "Build failed" }, WhyStep { level: 2, statement: "Stale doc snippet" }],
+            fishbone: [FishboneItem { category: "Context / Memory", cause: "Outdated example" }],
+            countermeasures: ["Add SymbolRef check gate"],
+        })?
+        let rca_mdx = export_rca_mdx(rca)
+        assert rca_mdx.contains("<RootCause id=\"RCA-1\"")
+        assert rca_mdx.contains("<FiveWhys>")
+        assert rca_mdx.contains("<Fishbone")
+
+        let cfg = TpsConfig { poka_yoke_threshold: 3, five_s_min_score: 85 }
+        let audit = TpsStore.record_5s_audit(1, 0, cfg)?
+        assert audit.score < 100
+        assert audit.findings.len() >= 2
+
+        let digest = TpsStore.kaizen_digest(cfg)?
+        assert digest.poka_yoke_candidates.len() == 1
+        assert digest.latest_5s_score == audit.score
+    }
+}

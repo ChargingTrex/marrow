@@ -1,0 +1,135 @@
+namespace marrow.collab
+
+/// Errors returned by the Marrow collaboration store.
+@derive(Eq, Show)
+pub enum CollabError {
+    NotFound { id: str }
+    InvalidInput { message: str }
+    Conflict { message: str }
+    Blocked { message: str }
+    Database { message: str }
+}
+
+/// Hybrid SQLite + MDX Kanban card.
+@derive(std.Json, Eq)
+pub struct KanbanCard {
+    pub id: str = ""
+    pub board_id: str = "main"
+    pub title: str = ""
+    pub body: str = ""
+    pub column_id: str = "todo"
+    pub priority: str = "medium"
+    pub owner: str = ""
+    pub worktree: str = ""
+    pub files: Vec<str> = []
+    pub gates: Vec<str> = []
+    pub depends_on: Vec<str> = []
+    pub position: i64 = 0
+    pub verified: bool = false
+    pub andon_frozen: bool = false
+    pub bounce_count: i64 = 0
+    pub updated_at: str = ""
+}
+
+/// A message posted on an async Chat Board channel or task thread.
+@derive(std.Json, Eq)
+pub struct ChatMessage {
+    pub id: i64 = 0
+    pub channel: str = "general"
+    pub task_id: str = ""
+    pub agent: str = ""
+    pub role: str = "agent"
+    pub kind: str = "message"
+    pub body: str = ""
+    pub evidence: str = ""
+    pub created_at: str = ""
+}
+
+/// An Agent Council deliberation session (blind Round 1 -> cross-exam -> vote -> sealed MDX ruling).
+@derive(std.Json, Eq)
+pub struct CouncilSession {
+    pub id: str = ""
+    pub topic: str = ""
+    pub options: Vec<str> = []
+    pub seats: Vec<str> = []
+    pub quorum: i64 = 2
+    pub max_rounds: i64 = 3
+    pub require_human: bool = false
+    pub linked_card: str = ""
+    pub phase: str = "blind"
+    pub status: str = "open"
+    pub outcome: str = ""
+    pub decision_summary: str = ""
+    pub action_items: Vec<str> = []
+    pub created_at: str = ""
+    pub sealed_at: str = ""
+}
+
+/// A Round 1 blind position or Round 2 cross-examination rebuttal in a Council session.
+@derive(std.Json, Eq)
+pub struct CouncilEntry {
+    pub id: i64 = 0
+    pub session_id: str = ""
+    pub seat: str = ""
+    pub round: i64 = 1
+    pub kind: str = "position"
+    pub target_seat: str = ""
+    pub body: str = ""
+    pub evidence: str = ""
+    pub created_at: str = ""
+}
+
+/// A binding vote cast in a Council session.
+@derive(std.Json, Eq)
+pub struct CouncilVote {
+    pub session_id: str = ""
+    pub seat: str = ""
+    pub option_choice: str = ""
+    pub stance: str = "approve"
+    pub reason: str = ""
+    pub created_at: str = ""
+}
+
+/// A structured Learning or Mistake memory record scoped by file globs and symbols.
+@derive(std.Json, Eq)
+pub struct MemoryEntry {
+    pub id: str = ""
+    pub kind: str = "learning"
+    pub title: str = ""
+    pub severity: str = "medium"
+    pub confidence: str = "high"
+    pub agent: str = ""
+    pub applies_to: Vec<str> = []
+    pub tags: Vec<str> = []
+    pub symbol_ref: str = ""
+    pub body: str = ""
+    pub verified_by: str = ""
+    pub hits: i64 = 1
+    pub status: str = "active"
+    pub updated_at: str = ""
+}
+
+/// Token-lean context bundle returned to coding agents via `marrow context`.
+@derive(std.Json, Eq)
+pub struct ContextBundle {
+    pub task: Option<KanbanCard> = .None
+    pub learnings: Vec<MemoryEntry> = []
+    pub mistakes: Vec<MemoryEntry> = []
+    pub rulings: Vec<CouncilSession> = []
+    pub recent_messages: Vec<ChatMessage> = []
+}
+
+/// Summary counters for the collaboration add-on dashboard.
+@derive(std.Json, Eq)
+pub struct CollabStats {
+    pub total_tasks: u64 = 0
+    pub todo_count: u64 = 0
+    pub in_progress_count: u64 = 0
+    pub done_count: u64 = 0
+    pub frozen_count: u64 = 0
+    pub message_count: u64 = 0
+    pub council_open: u64 = 0
+    pub council_sealed: u64 = 0
+    pub learning_count: u64 = 0
+    pub mistake_count: u64 = 0
+}

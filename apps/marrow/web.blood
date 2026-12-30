@@ -1,0 +1,205 @@
+namespace marrow.app
+
+priv fn web_layout(cfg: MarrowConfig, title: str, active: str, body: str) -> http.Response {
+    let collab_on = has_plugin(cfg, "collab")
+    let tps_on = has_plugin(cfg, "tps")
+    let nav_items = "<a href=\"/\"${if active == "home" { " data-active" } else { "" }}>Home</a>"
+    nav_items.push("<a href=\"/docs\"${if active == "docs" { " data-active" } else { "" }}>Docs</a>")
+    if collab_on {
+        nav_items.push("<a href=\"/kanban\"${if active == "kanban" { " data-active" } else { "" }}>Kanban</a>")
+        nav_items.push("<a href=\"/chat\"${if active == "chat" { " data-active" } else { "" }}>Chat</a>")
+        nav_items.push("<a href=\"/council\"${if active == "council" { " data-active" } else { "" }}>Council</a>")
+        nav_items.push("<a href=\"/memory\"${if active == "memory" { " data-active" } else { "" }}>Memory</a>")
+    }
+    if tps_on {
+        nav_items.push("<a href=\"/tps\"${if active == "tps" { " data-active" } else { "" }}>5S / TPS</a>")
+    }
+    let html_doc = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>${esc(title)} — ${esc(cfg.title)}</title>
+<link rel="stylesheet" href="/assets/marrow.css">
+</head>
+<body>
+<header class="mw-nav"><div class="mw-nav-inner">
+  <a class="mw-brand" href="/"><span class="mw-brand-dot"></span>${esc(cfg.title)}</a>
+  <nav class="mw-nav-links">
+    $nav_items
+    <button type="button" class="mw-btn" data-theme-toggle>Theme</button>
+  </nav>
+</div></header>
+$body
+<script src="/assets/marrow.js"></script>
+</body>
+</html>
+"""
+    http.Response.text(200, html_doc).with_content_type("text/html; charset=utf-8")
+}
+
+pub fn page_home(root: str, cfg: MarrowConfig) -> http.Response needs { std.sys.Fs, marrow.collab.CollabStore, marrow.tps.TpsStore } {
+    let pages = load_site_pages(root, cfg)
+    let c_badge = if has_plugin(cfg, "collab") { "<span class=\"mw-badge mw-badge-ok\">collab: on</span>" } else { "<span class=\"mw-badge\">collab: off</span>" }
+    let t_badge = if has_plugin(cfg, "tps") { "<span class=\"mw-badge mw-badge-ok\">tps/5s: on</span>" } else { "<span class=\"mw-badge\">tps/5s: off</span>" }
+    let stats_html = ""
+    if has_plugin(cfg, "collab") {
+        if (try marrow.collab.CollabStore.stats()) is .Ok(cs) {
+            stats_html.push("<div class=\"mw-card-grid\">")
+            stats_html.push("<div class=\"mw-stat-card\"><div class=\"mw-stat-num\">${pages.len()}</div><div class=\"mw-stat-lbl\">MDX Pages</div></div>")
+            stats_html.push("<div class=\"mw-stat-card\"><div class=\"mw-stat-num\">${cs.total_tasks}</div><div class=\"mw-stat-lbl\">Kanban Cards</div></div>")
+            stats_html.push("<div class=\"mw-stat-card\"><div class=\"mw-stat-num\">${cs.council_open}/${cs.council_sealed}</div><div class=\"mw-stat-lbl\">Council Open / Sealed</div></div>")
+            stats_html.push("<div class=\"mw-stat-card\"><div class=\"mw-stat-num\">${cs.learning_count}/${cs.mistake_count}</div><div class=\"mw-stat-lbl\">Learnings / Mistakes</div></div>")
+            stats_html.push("</div>")
+        }
+    }
+    let body = """
+<main class="mw-main">
+  <h1>${esc(cfg.title)}</h1>
+  <p>Pure-Blood Docusaurus-style MDX docs hub with pluggable Agent Collaboration and Toyota Production System / 5S guardrails.</p>
+  <p>$c_badge $t_badge</p>
+  $stats_html
+  <div class="mw-card-grid">
+    <a class="mw-feature-card" href="/docs"><div class="mw-fc-head"><strong>MDX Docs</strong></div><div class="mw-fc-body">Directives, tabs, SymbolRef checks, Mermaid, syntax highlighting.</div></a>
+    <a class="mw-feature-card" href="/kanban"><div class="mw-fc-head"><strong>Kanban Board</strong><span class="mw-badge">collab</span></div><div class="mw-fc-body">Hybrid SQLite WAL claims + clean `.mdx` exports.</div></a>
+    <a class="mw-feature-card" href="/council"><div class="mw-fc-head"><strong>Agent Council</strong><span class="mw-badge">collab</span></div><div class="mw-fc-body">Blind Round 1 deliberation, votes, sealed `.mdx` rulings.</div></a>
+    <a class="mw-feature-card" href="/tps"><div class="mw-fc-head"><strong>5S &amp; TPS / Kaizen</strong><span class="mw-badge">tps</span></div><div class="mw-fc-body">WIP limits, Andon cord, Poka-Yoke, 5 Whys &amp; Fishbone RCAs.</div></a>
+  </div>
+</main>
+"""
+    web_layout(cfg, "Home", "home", body)
+}
+
+pub fn page_docs(root: str, cfg: MarrowConfig, slug: str) -> http.Response needs { std.sys.Fs } {
+    let pages = load_site_pages(root, cfg)
+    if pages.is_empty() {
+        return web_layout(cfg, "Docs", "docs", "<main class=\"mw-main\"><h1>No docs found</h1><p>Add <code>.mdx</code> files under <code>${esc(cfg.docs_dir)}/</code>.</p></main>")
+    }
+    let active_page = pages[0].clone()
+    if !slug.is_empty() {
+        for p in pages {
+            if p.slug == slug { active_page = p.clone(); break }
+        }
+    }
+    let side = ""
+    for p in pages {
+        let act = if p.slug == active_page.slug { " data-active" } else { "" }
+        side.push("<a href=\"/docs/${esc_attr(p.slug)}\"$act>${esc(p.title)}</a>\n")
+    }
+    let toc = ""
+    for h in active_page.toc {
+        let cls = if h.level >= 3 { " class=\"toc-l3\"" } else { "" }
+        toc.push("<a$cls href=\"#${esc_attr(h.id)}\">${esc(h.text)}</a>\n")
+    }
+    let body = "<div class=\"mw-shell\"><aside class=\"mw-sidebar\">$side</aside><article class=\"mw-article\">${active_page.html}</article><aside class=\"mw-toc\"><strong>On this page</strong>$toc</aside></div>"
+    web_layout(cfg, active_page.title, "docs", body)
+}
+
+pub fn page_kanban(cfg: MarrowConfig) -> http.Response needs { marrow.collab.CollabStore } {
+    if !has_plugin(cfg, "collab") {
+        return web_layout(cfg, "Kanban Disabled", "kanban", "<main class=\"mw-main\"><p>Enable <code>\"collab\"</code> in <code>marrow.toml</code>.</p></main>")
+    }
+    let tasks = (try marrow.collab.CollabStore.list_tasks("all")).ok() ?? []
+    let cols: Vec<(str, str)> = [("todo", "Todo"), ("in_progress", "In Progress"), ("review", "Review"), ("done", "Done")]
+    let html_cols = ""
+    for (cid, ctitle) in cols {
+        let cards_html = ""
+        let count: u64 = 0
+        for t in tasks {
+            if t.column_id != cid { continue }
+            count += 1
+            let fcls = if t.andon_frozen { " mw-kcard-frozen" } else { "" }
+            let fbadge = if t.andon_frozen { "<span class=\"mw-badge mw-badge-danger\">ANDON</span>" } else { "" }
+            let obadge = if t.owner.is_empty() { "" } else { "<span class=\"mw-chip\">${esc(t.owner)}</span>" }
+            let vbadge = if t.verified { "<span class=\"mw-badge mw-badge-ok\">verified</span>" } else { "" }
+            cards_html.push("<div class=\"mw-kcard mw-prio-${esc_attr(t.priority)}$fcls\"><div class=\"mw-kcard-meta\"><span class=\"mw-id\">${esc(t.id)}</span>$obadge$fbadge$vbadge</div><div class=\"mw-kcard-title\">${esc(t.title)}</div><div class=\"mw-kcard-body\">${esc(t.body)}</div></div>")
+        }
+        html_cols.push("<div class=\"mw-kcol\"><div class=\"mw-kcol-head\"><span>$ctitle</span><span>$count</span></div>$cards_html</div>")
+    }
+    let wip_note = if has_plugin(cfg, "tps") { "<span class=\"mw-badge mw-badge-brass\">WIP cap: ${cfg.tps.wip_limit_in_progress} global / ${cfg.tps.wip_limit_per_agent} per agent</span>" } else { "" }
+    let body = "<main class=\"mw-main\"><div class=\"mw-panel-head\"><h1>Kanban Board</h1>$wip_note</div><p>Hybrid SQLite WAL state with clean <code>.mdx</code> snapshots via <code>marrow task export</code>.</p><div class=\"mw-kanban-cols\">$html_cols</div></main>"
+    web_layout(cfg, "Kanban", "kanban", body)
+}
+
+pub fn page_chat(cfg: MarrowConfig, channel: str) -> http.Response needs { marrow.collab.CollabStore } {
+    let ch = if channel.trim().is_empty() { "general" } else { channel.trim() }
+    let channels = (try marrow.collab.CollabStore.list_channels()).ok() ?? ["general"]
+    let msgs = (try marrow.collab.CollabStore.list_chat(ch)).ok() ?? []
+    let ch_html = ""
+    for c in channels {
+        ch_html.push("<a class=\"mw-btn\" href=\"/chat?channel=${esc_attr(c)}\">#${esc(c)}</a> ")
+    }
+    let m_html = ""
+    for m in msgs {
+        m_html.push("<div class=\"mw-chat-msg\"><div class=\"mw-msg-head\"><strong>${esc(m.agent)}</strong><span class=\"mw-chip\">${esc(m.role)}</span><span class=\"mw-time\">${esc(m.created_at)}</span></div><div>${esc(m.body)}</div></div>")
+    }
+    if m_html.is_empty() { m_html = "<p>No messages in <code>#${esc(ch)}</code> yet. Post via <code>marrow chat post</code> or <code>POST /api/v1/chat</code>.</p>" }
+    let body = "<main class=\"mw-main\"><h1>Chat Boards</h1><div class=\"mw-panel-head\">$ch_html</div><div class=\"mw-chat-thread\"><div class=\"mw-panel-head\"><strong>#${esc(ch)}</strong></div>$m_html</div></main>"
+    web_layout(cfg, "Chat", "chat", body)
+}
+
+pub fn page_council(cfg: MarrowConfig) -> http.Response needs { marrow.collab.CollabStore } {
+    let sessions = (try marrow.collab.CollabStore.list_councils()).ok() ?? []
+    let html_list = ""
+    for s in sessions {
+        let sbadge = if s.status == "sealed" { "<span class=\"mw-badge mw-badge-ok\">sealed</span>" } else { "<span class=\"mw-badge mw-badge-warn\">${esc(s.phase)}</span>" }
+        let dec = if s.decision_summary.is_empty() { "" } else { "<p><strong>Decision:</strong> ${esc(s.decision_summary)}</p>" }
+        let votes = (try marrow.collab.CollabStore.list_council_votes(s.id)).ok() ?? []
+        html_list.push("<section class=\"mw-ruling\"><div class=\"mw-panel-head\"><span class=\"mw-badge mw-badge-brass\">${esc(s.id)}</span><strong>${esc(s.topic)}</strong>$sbadge<span class=\"mw-chip\">votes: ${votes.len()}/${s.quorum}</span></div>$dec<div class=\"mw-time\">Seats: ${esc(std.text.join(s.seats, ", "))}</div></section>")
+    }
+    if html_list.is_empty() { html_list = "<p>No Council sessions open. Start one with <code>marrow council open</code>.</p>" }
+    let body = "<main class=\"mw-main\"><h1>Agent Council</h1><p>Structured deliberation chamber with blind Round 1 gating, evidence-backed cross-exam, binding votes, and sealed <code>.mdx</code> rulings.</p>$html_list</main>"
+    web_layout(cfg, "Council", "council", body)
+}
+
+pub fn page_memory(cfg: MarrowConfig) -> http.Response needs { marrow.collab.CollabStore } {
+    let items = (try marrow.collab.CollabStore.list_memory("all", "all")).ok() ?? []
+    let html_list = ""
+    for m in items {
+        let cls = if m.kind == "mistake" { "mw-memory mw-mistake" } else { "mw-memory mw-learning" }
+        let bcls = if m.kind == "mistake" { "mw-badge-danger" } else { "mw-badge-ok" }
+        html_list.push("<aside class=\"$cls\"><div class=\"mw-msg-head\"><span class=\"mw-badge $bcls\">${esc(m.kind)} ${esc(m.id)}</span><strong>${esc(m.title)}</strong><span class=\"mw-chip\">hits: ${m.hits}</span><span class=\"mw-time\">${esc(std.text.join(m.applies_to, ", "))}</span></div><div>${esc(m.body)}</div></aside>")
+    }
+    if html_list.is_empty() { html_list = "<p>No Learnings or Mistakes recorded yet.</p>" }
+    let body = "<main class=\"mw-main\"><h1>Learnings &amp; Mistakes Memory</h1><p>Scoped by file globs and injected into agent context via <code>marrow context</code>.</p>$html_list</main>"
+    web_layout(cfg, "Memory", "memory", body)
+}
+
+pub fn page_tps(cfg: MarrowConfig) -> http.Response needs { marrow.tps.TpsStore } {
+    if !has_plugin(cfg, "tps") {
+        return web_layout(cfg, "TPS Disabled", "tps", "<main class=\"mw-main\"><p>Enable <code>\"tps\"</code> in <code>marrow.toml</code>.</p></main>")
+    }
+    let digest_res = try marrow.tps.TpsStore.kaizen_digest(cfg.tps)
+    let andons = (try marrow.tps.TpsStore.list_andons(false)).ok() ?? []
+    let rcas = (try marrow.tps.TpsStore.list_rcas()).ok() ?? []
+    let audit = (try marrow.tps.TpsStore.latest_5s_audit()).ok() ?? .None
+
+    let cards = match digest_res {
+        .Ok(d) => """
+<div class="mw-card-grid">
+  <div class="mw-stat-card"><div class="mw-stat-num">${d.latest_5s_score}/100</div><div class="mw-stat-lbl">5S Hygiene Score</div></div>
+  <div class="mw-stat-card"><div class="mw-stat-num">${d.active_andons}</div><div class="mw-stat-lbl">Active Andon Stops</div></div>
+  <div class="mw-stat-card"><div class="mw-stat-num">${d.verified_done_pct}%</div><div class="mw-stat-lbl">Verified Done Rate</div></div>
+  <div class="mw-stat-card"><div class="mw-stat-num">${d.poka_yoke_candidates.len()}</div><div class="mw-stat-lbl">Poka-Yoke Queue</div></div>
+</div>
+"""
+        .Err(_) => ""
+    }
+    let audit_html = match audit {
+        .Some(rep) => "<p><strong>Pillars:</strong> Seiri ${rep.seiri_score}/20 · Seiton ${rep.seiton_score}/20 · Seiso ${rep.seiso_score}/20 · Seiketsu ${rep.seiketsu_score}/20 · Shitsuke ${rep.shitsuke_score}/20</p>"
+        .None => "<p>No 5S audit run yet — run <code>marrow 5s</code>.</p>"
+    }
+    let andon_html = ""
+    for a in andons {
+        if a.status == "active" {
+            andon_html.push("<div class=\"mw-andon-banner\"><strong>ANDON #${a.id}</strong> on <code>${esc(a.target_task)}</code> — ${esc(a.reason)}</div>")
+        }
+    }
+    let rca_html = ""
+    for r in rcas {
+        rca_html.push("<section class=\"mw-rca\"><div class=\"mw-panel-head\"><span class=\"mw-badge mw-badge-accent\">${esc(r.id)}</span><strong>${esc(r.title)}</strong><span class=\"mw-chip\">${r.whys.len()} whys · ${r.fishbone.len()} fishbone</span></div></section>")
+    }
+    let body = "<main class=\"mw-main\"><h1>5S &amp; Toyota Production System (Add-On)</h1>$cards$audit_html$andon_html<h2>Root-Cause Analyses (5 Whys / Fishbone)</h2>${if rca_html.is_empty() { "<p>No RCAs recorded.</p>" } else { rca_html }}</main>"
+    web_layout(cfg, "5S / TPS", "tps", body)
+}

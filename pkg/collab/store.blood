@@ -1,0 +1,863 @@
+namespace marrow.collab
+
+@derive(sql.Row)
+priv struct TaskRow {
+    pub id: str
+    pub board_id: str
+    pub title: str
+    pub body: str
+    pub column_id: str
+    pub priority: str
+    pub owner: str
+    pub worktree: str
+    pub files_json: str
+    pub gates_json: str
+    pub depends_on_json: str
+    pub position: i64
+    pub verified: i64
+    pub andon_frozen: i64
+    pub bounce_count: i64
+    pub updated_at: str
+}
+
+@derive(sql.Row)
+priv struct ChatRow {
+    pub id: i64
+    pub channel: str
+    pub task_id: str
+    pub agent: str
+    pub role: str
+    pub kind: str
+    pub body: str
+    pub evidence: str
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct ChannelRow {
+    pub channel: str
+}
+
+@derive(sql.Row)
+priv struct CouncilRow {
+    pub id: str
+    pub topic: str
+    pub options_json: str
+    pub seats_json: str
+    pub quorum: i64
+    pub max_rounds: i64
+    pub require_human: i64
+    pub linked_card: str
+    pub phase: str
+    pub status: str
+    pub outcome: str
+    pub decision_summary: str
+    pub action_items_json: str
+    pub created_at: str
+    pub sealed_at: str
+}
+
+@derive(sql.Row)
+priv struct CouncilEntryRow {
+    pub id: i64
+    pub session_id: str
+    pub seat: str
+    pub round: i64
+    pub kind: str
+    pub target_seat: str
+    pub body: str
+    pub evidence: str
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct CouncilVoteRow {
+    pub session_id: str
+    pub seat: str
+    pub option_choice: str
+    pub stance: str
+    pub reason: str
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct MemoryRow {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub severity: str
+    pub confidence: str
+    pub agent: str
+    pub applies_to_json: str
+    pub tags_json: str
+    pub symbol_ref: str
+    pub body: str
+    pub verified_by: str
+    pub hits: i64
+    pub status: str
+    pub updated_at: str
+}
+
+@derive(sql.Row)
+priv struct SeatRow {
+    pub seat: str
+}
+
+priv fn db_err(e: sql.Error) -> CollabError {
+    CollabError.Database { message: "$e" }
+}
+
+priv fn now_rfc() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn decode_strs(raw: str) -> Vec<str> {
+    match (try std.json.decode<Vec<str>>(raw)) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
+
+priv fn task_from_row(move r: TaskRow) -> KanbanCard {
+    KanbanCard {
+        id: r.id,
+        board_id: r.board_id,
+        title: r.title,
+        body: r.body,
+        column_id: r.column_id,
+        priority: r.priority,
+        owner: r.owner,
+        worktree: r.worktree,
+        files: decode_strs(r.files_json),
+        gates: decode_strs(r.gates_json),
+        depends_on: decode_strs(r.depends_on_json),
+        position: r.position,
+        verified: r.verified != 0,
+        andon_frozen: r.andon_frozen != 0,
+        bounce_count: r.bounce_count,
+        updated_at: r.updated_at,
+    }
+}
+
+priv fn council_from_row(move r: CouncilRow) -> CouncilSession {
+    CouncilSession {
+        id: r.id,
+        topic: r.topic,
+        options: decode_strs(r.options_json),
+        seats: decode_strs(r.seats_json),
+        quorum: r.quorum,
+        max_rounds: r.max_rounds,
+        require_human: r.require_human != 0,
+        linked_card: r.linked_card,
+        phase: r.phase,
+        status: r.status,
+        outcome: r.outcome,
+        decision_summary: r.decision_summary,
+        action_items: decode_strs(r.action_items_json),
+        created_at: r.created_at,
+        sealed_at: r.sealed_at,
+    }
+}
+
+priv fn memory_from_row(move r: MemoryRow) -> MemoryEntry {
+    MemoryEntry {
+        id: r.id,
+        kind: r.kind,
+        title: r.title,
+        severity: r.severity,
+        confidence: r.confidence,
+        agent: r.agent,
+        applies_to: decode_strs(r.applies_to_json),
+        tags: decode_strs(r.tags_json),
+        symbol_ref: r.symbol_ref,
+        body: r.body,
+        verified_by: r.verified_by,
+        hits: r.hits,
+        status: r.status,
+        updated_at: r.updated_at,
+    }
+}
+
+/// Core collaboration store service for hybrid SQLite/MDX Kanban, Chat Boards, blind-round Council, and Memory.
+pub service CollabStore {
+    fn init_schema() fails { CollabError };
+    fn upsert_task(card: KanbanCard) -> KanbanCard fails { CollabError };
+    fn get_task(id: str) -> KanbanCard fails { CollabError };
+    fn list_tasks(board_id: str) -> Vec<KanbanCard> fails { CollabError };
+    fn claim_task(id: str, agent: str, worktree: str) -> KanbanCard fails { CollabError };
+    fn move_task(id: str, to_col: str, actor: str, note: str, verified: bool) -> KanbanCard fails { CollabError };
+    fn set_task_frozen(id: str, frozen: bool, actor: str, note: str) fails { CollabError };
+    fn import_kanban_mdx(board_id: str, src: str) -> u64 fails { CollabError };
+    fn post_chat(channel: str, task_id: str, agent: str, role: str, kind: str, body: str, evidence: str) -> ChatMessage fails { CollabError };
+    fn list_chat(channel: str) -> Vec<ChatMessage> fails { CollabError };
+    fn list_channels() -> Vec<str> fails { CollabError };
+    fn open_council(session: CouncilSession) -> CouncilSession fails { CollabError };
+    fn get_council(id: str) -> CouncilSession fails { CollabError };
+    fn list_councils() -> Vec<CouncilSession> fails { CollabError };
+    fn submit_council_entry(session_id: str, seat: str, round: i64, kind: str, target_seat: str, body: str, evidence: str) -> CouncilEntry fails { CollabError };
+    fn list_council_entries(session_id: str, viewer_seat: str) -> Vec<CouncilEntry> fails { CollabError };
+    fn cast_council_vote(session_id: str, seat: str, option_choice: str, stance: str, reason: str) -> CouncilVote fails { CollabError };
+    fn list_council_votes(session_id: str) -> Vec<CouncilVote> fails { CollabError };
+    fn seal_council(session_id: str, outcome: str, summary: str, action_items: Vec<str>) -> str fails { CollabError };
+    fn record_memory(entry: MemoryEntry) -> MemoryEntry fails { CollabError };
+    fn list_memory(kind: str, status: str) -> Vec<MemoryEntry> fails { CollabError };
+    fn scoped_context(task_id: str, files: Vec<str>, query: str) -> ContextBundle fails { CollabError };
+    fn stats() -> CollabStats fails { CollabError };
+}
+
+priv fn insert_event(task_id: str, actor: str, event_type: str, from_col: str, to_col: str, note: str) needs { sql.Db, std.sys.Clock } fails { CollabError } {
+    let ts = now_rfc()
+    let _ = try {
+        sql.exec(
+            "INSERT INTO task_events (task_id, actor, event_type, from_col, to_col, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [sql.text(task_id), sql.text(actor), sql.text(event_type), sql.text(from_col), sql.text(to_col), sql.text(note), sql.text(ts)],
+        )?
+    } catch { e => fail db_err(e) }
+}
+
+priv fn load_task(id: str) -> KanbanCard needs { sql.Db } fails { CollabError } {
+    let row_opt = try {
+        sql.query_opt<TaskRow>(
+            "SELECT id, board_id, title, body, column_id, priority, owner, worktree, files_json, gates_json, depends_on_json, position, verified, andon_frozen, bounce_count, updated_at FROM tasks WHERE id = ?",
+            [sql.text(id)],
+        )?
+    } catch { e => fail db_err(e) }
+    let .Some(r) = row_opt else { fail CollabError.NotFound { id: id.clone() } }
+    task_from_row(move r)
+}
+
+priv fn load_council(id: str) -> CouncilSession needs { sql.Db } fails { CollabError } {
+    let row_opt = try {
+        sql.query_opt<CouncilRow>(
+            "SELECT id, topic, options_json, seats_json, quorum, max_rounds, require_human, linked_card, phase, status, outcome, decision_summary, action_items_json, created_at, sealed_at FROM council_sessions WHERE id = ?",
+            [sql.text(id)],
+        )?
+    } catch { e => fail db_err(e) }
+    let .Some(r) = row_opt else { fail CollabError.NotFound { id: id.clone() } }
+    council_from_row(move r)
+}
+
+priv fn do_upsert_task(card: KanbanCard) -> KanbanCard needs { sql.Db, std.sys.Clock } fails { CollabError } {
+    if card.id.trim().is_empty() || card.title.trim().is_empty() {
+        fail CollabError.InvalidInput { message: "task requires non-empty id and title" }
+    }
+    let ts = now_rfc()
+    let _ = try {
+        sql.exec(
+            """
+INSERT OR REPLACE INTO tasks (
+    id, board_id, title, body, column_id, priority, owner, worktree,
+    files_json, gates_json, depends_on_json, position, verified, andon_frozen, bounce_count, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+            [
+                sql.text(card.id.trim()),
+                sql.text(if card.board_id.is_empty() { "main" } else { card.board_id.clone() }),
+                sql.text(card.title.trim()),
+                sql.text(card.body),
+                sql.text(if card.column_id.is_empty() { "todo" } else { card.column_id.clone() }),
+                sql.text(if card.priority.is_empty() { "medium" } else { card.priority.clone() }),
+                sql.text(card.owner),
+                sql.text(card.worktree),
+                sql.text(std.json.encode<Vec<str>>(card.files)),
+                sql.text(std.json.encode<Vec<str>>(card.gates)),
+                sql.text(std.json.encode<Vec<str>>(card.depends_on)),
+                sql.int(card.position),
+                sql.int(if card.verified { 1 } else { 0 }),
+                sql.int(if card.andon_frozen { 1 } else { 0 }),
+                sql.int(card.bounce_count),
+                sql.text(ts),
+            ],
+        )?
+    } catch { e => fail db_err(e) }
+    load_task(card.id.trim())?
+}
+
+priv fn query_tasks(board_id: str) -> Vec<KanbanCard> needs { sql.Db } fails { CollabError } {
+    let rows = if board_id.trim().is_empty() || board_id == "all" {
+        try {
+            sql.query_as<TaskRow>(
+                "SELECT id, board_id, title, body, column_id, priority, owner, worktree, files_json, gates_json, depends_on_json, position, verified, andon_frozen, bounce_count, updated_at FROM tasks ORDER BY position ASC, id ASC",
+                [],
+            )?
+        } catch { e => fail db_err(e) }
+    } else {
+        try {
+            sql.query_as<TaskRow>(
+                "SELECT id, board_id, title, body, column_id, priority, owner, worktree, files_json, gates_json, depends_on_json, position, verified, andon_frozen, bounce_count, updated_at FROM tasks WHERE board_id = ? ORDER BY position ASC, id ASC",
+                [sql.text(board_id)],
+            )?
+        } catch { e => fail db_err(e) }
+    }
+    let out: Vec<KanbanCard> = []
+    for r in move rows { out.push(task_from_row(move r)) }
+    out
+}
+
+priv fn query_chat(channel: str) -> Vec<ChatMessage> needs { sql.Db } fails { CollabError } {
+    let ch = if channel.starts_with("#") {
+        let cv: view str = channel[1..]
+        cv.to_owned()
+    } else {
+        channel.trim()
+    }
+    let rows = try {
+        sql.query_as<ChatRow>(
+            "SELECT id, channel, task_id, agent, role, kind, body, evidence, created_at FROM chat_messages WHERE channel = ? ORDER BY id ASC",
+            [sql.text(ch)],
+        )?
+    } catch { e => fail db_err(e) }
+    let out: Vec<ChatMessage> = []
+    for r in move rows {
+        out.push(ChatMessage {
+            id: r.id, channel: r.channel, task_id: r.task_id, agent: r.agent,
+            role: r.role, kind: r.kind, body: r.body, evidence: r.evidence, created_at: r.created_at,
+        })
+    }
+    out
+}
+
+priv fn query_channels() -> Vec<str> needs { sql.Db } fails { CollabError } {
+    let rows = try {
+        sql.query_as<ChannelRow>("SELECT DISTINCT channel FROM chat_messages ORDER BY channel ASC", [])?
+    } catch { e => fail db_err(e) }
+    let out: Vec<str> = []
+    for r in move rows { out.push(r.channel) }
+    out
+}
+
+priv fn query_councils() -> Vec<CouncilSession> needs { sql.Db } fails { CollabError } {
+    let rows = try {
+        sql.query_as<CouncilRow>(
+            "SELECT id, topic, options_json, seats_json, quorum, max_rounds, require_human, linked_card, phase, status, outcome, decision_summary, action_items_json, created_at, sealed_at FROM council_sessions ORDER BY created_at DESC, id DESC",
+            [],
+        )?
+    } catch { e => fail db_err(e) }
+    let out: Vec<CouncilSession> = []
+    for r in move rows { out.push(council_from_row(move r)) }
+    out
+}
+
+priv fn query_council_entries(session_id: str, viewer_seat: str) -> Vec<CouncilEntry> needs { sql.Db } fails { CollabError } {
+    let s = load_council(session_id)?
+    let rows = try {
+        sql.query_as<CouncilEntryRow>(
+            "SELECT id, session_id, seat, round, kind, target_seat, body, evidence, created_at FROM council_entries WHERE session_id = ? ORDER BY round ASC, id ASC",
+            [sql.text(session_id)],
+        )?
+    } catch { e => fail db_err(e) }
+    let out: Vec<CouncilEntry> = []
+    let blind_active = s.phase == "blind" && s.status != "sealed" && viewer_seat != "chair"
+    for r in move rows {
+        if blind_active && r.round == 1 && r.seat != viewer_seat {
+            continue
+        }
+        out.push(CouncilEntry {
+            id: r.id, session_id: r.session_id, seat: r.seat, round: r.round, kind: r.kind,
+            target_seat: r.target_seat, body: r.body, evidence: r.evidence, created_at: r.created_at,
+        })
+    }
+    out
+}
+
+priv fn query_council_votes(session_id: str) -> Vec<CouncilVote> needs { sql.Db } fails { CollabError } {
+    let rows = try {
+        sql.query_as<CouncilVoteRow>(
+            "SELECT session_id, seat, option_choice, stance, reason, created_at FROM council_votes WHERE session_id = ? ORDER BY seat ASC",
+            [sql.text(session_id)],
+        )?
+    } catch { e => fail db_err(e) }
+    let out: Vec<CouncilVote> = []
+    for r in move rows {
+        out.push(CouncilVote {
+            session_id: r.session_id, seat: r.seat, option_choice: r.option_choice,
+            stance: r.stance, reason: r.reason, created_at: r.created_at,
+        })
+    }
+    out
+}
+
+priv fn query_memory(kind: str, status: str) -> Vec<MemoryEntry> needs { sql.Db } fails { CollabError } {
+    let rows = try {
+        sql.query_as<MemoryRow>(
+            "SELECT id, kind, title, severity, confidence, agent, applies_to_json, tags_json, symbol_ref, body, verified_by, hits, status, updated_at FROM memory_entries ORDER BY hits DESC, updated_at DESC",
+            [],
+        )?
+    } catch { e => fail db_err(e) }
+    let out: Vec<MemoryEntry> = []
+    for r in move rows {
+        if !kind.is_empty() && kind != "all" && r.kind != kind { continue }
+        if !status.is_empty() && status != "all" && r.status != status { continue }
+        out.push(memory_from_row(move r))
+    }
+    out
+}
+
+/// Default SQLite implementation of `CollabStore` (WAL-friendly, deterministic in tests via `sql.sqlite.Memory`).
+pub layer CollabStore.Sqlite: CollabStore needs { sql.Db, std.sys.Clock } {
+    fn init_schema() fails { CollabError } {
+        let _ = try { sql.exec_script(COLLAB_SCHEMA_SQL)? } catch { e => fail db_err(e) }
+    }
+
+    fn upsert_task(card: KanbanCard) -> KanbanCard fails { CollabError } {
+        do_upsert_task(card)?
+    }
+
+    fn get_task(id: str) -> KanbanCard fails { CollabError } {
+        load_task(id)?
+    }
+
+    fn list_tasks(board_id: str) -> Vec<KanbanCard> fails { CollabError } {
+        query_tasks(board_id)?
+    }
+
+    fn claim_task(id: str, agent: str, worktree: str) -> KanbanCard fails { CollabError } {
+        if agent.trim().is_empty() {
+            fail CollabError.InvalidInput { message: "claim requires non-empty agent name" }
+        }
+        let card = load_task(id)?
+        if card.andon_frozen {
+            fail CollabError.Blocked { message: "Task ${card.id} is frozen by an active Andon stop" }
+        }
+        if !card.owner.is_empty() && card.owner != agent {
+            fail CollabError.Conflict { message: "Task ${card.id} is already claimed by ${card.owner}" }
+        }
+        for dep in card.depends_on {
+            let dep_res = try load_task(dep)
+            if dep_res is .Ok(dc) {
+                if dc.column_id != "done" {
+                    fail CollabError.Blocked { message: "Task ${card.id} is blocked by unfinished dependency ${dc.id} (${dc.column_id})" }
+                }
+            }
+        }
+        let ts = now_rfc()
+        let next_col = if card.column_id == "todo" { "in_progress" } else { card.column_id.clone() }
+        let _ = try {
+            sql.exec(
+                "UPDATE tasks SET owner = ?, worktree = ?, column_id = ?, updated_at = ? WHERE id = ?",
+                [sql.text(agent), sql.text(worktree), sql.text(next_col), sql.text(ts), sql.text(id)],
+            )?
+        } catch { e => fail db_err(e) }
+        insert_event(id, agent, "claim", card.column_id, next_col, "worktree=$worktree")?
+        load_task(id)?
+    }
+
+    fn move_task(id: str, to_col: str, actor: str, note: str, verified: bool) -> KanbanCard fails { CollabError } {
+        let card = load_task(id)?
+        if card.andon_frozen && to_col != "todo" {
+            fail CollabError.Blocked { message: "Task ${card.id} is frozen by an active Andon stop" }
+        }
+        if to_col == "done" {
+            for dep in card.depends_on {
+                let dep_res = try load_task(dep)
+                if dep_res is .Ok(dc) {
+                    if dc.column_id != "done" {
+                        fail CollabError.Blocked { message: "Cannot complete ${card.id}: dependency ${dc.id} is not done" }
+                    }
+                }
+            }
+        }
+        let bounce = card.bounce_count
+        if (card.column_id == "review" || card.column_id == "done") && (to_col == "todo" || to_col == "in_progress") {
+            bounce += 1
+        }
+        let next_verified = if to_col == "done" { verified || card.verified } else { card.verified }
+        let ts = now_rfc()
+        let _ = try {
+            sql.exec(
+                "UPDATE tasks SET column_id = ?, verified = ?, bounce_count = ?, updated_at = ? WHERE id = ?",
+                [sql.text(to_col), sql.int(if next_verified { 1 } else { 0 }), sql.int(bounce), sql.text(ts), sql.text(id)],
+            )?
+        } catch { e => fail db_err(e) }
+        insert_event(id, actor, "move", card.column_id, to_col, note)?
+        load_task(id)?
+    }
+
+    fn set_task_frozen(id: str, frozen: bool, actor: str, note: str) fails { CollabError } {
+        let card = load_task(id)?
+        let ts = now_rfc()
+        let _ = try {
+            sql.exec(
+                "UPDATE tasks SET andon_frozen = ?, updated_at = ? WHERE id = ?",
+                [sql.int(if frozen { 1 } else { 0 }), sql.text(ts), sql.text(id)],
+            )?
+        } catch { e => fail db_err(e) }
+        insert_event(id, actor, if frozen { "andon_freeze" } else { "andon_resume" }, card.column_id, card.column_id, note)?
+    }
+
+    fn import_kanban_mdx(board_id: str, src: str) -> u64 fails { CollabError } {
+        let parsed = marrow.mdx.extract_kanban_cards(src)
+        let pos: i64 = 0
+        for p in move parsed {
+            let card = KanbanCard {
+                id: p.id,
+                board_id: board_id.clone(),
+                title: p.title,
+                body: p.body,
+                column_id: p.column_id,
+                priority: p.priority,
+                owner: p.owner,
+                worktree: p.worktree,
+                files: p.files,
+                gates: p.gates,
+                depends_on: p.depends_on,
+                position: pos,
+            }
+            let _ = do_upsert_task(card)?
+            pos += 1
+        }
+        pos.to_u64()
+    }
+
+    fn post_chat(channel: str, task_id: str, agent: str, role: str, kind: str, body: str, evidence: str) -> ChatMessage fails { CollabError } {
+        if channel.trim().is_empty() || agent.trim().is_empty() || body.trim().is_empty() {
+            fail CollabError.InvalidInput { message: "chat post requires channel, agent, and body" }
+        }
+        let ch = if channel.starts_with("#") {
+            let cv: view str = channel[1..]
+            cv.to_owned()
+        } else {
+            channel.trim()
+        }
+        let ts = now_rfc()
+        let _ = try {
+            sql.exec(
+                "INSERT INTO chat_messages (channel, task_id, agent, role, kind, body, evidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(ch),
+                    sql.text(task_id),
+                    sql.text(agent),
+                    sql.text(if role.is_empty() { "agent" } else { role.clone() }),
+                    sql.text(if kind.is_empty() { "message" } else { kind.clone() }),
+                    sql.text(body),
+                    sql.text(evidence),
+                    sql.text(ts),
+                ],
+            )?
+        } catch { e => fail db_err(e) }
+        let rows = try {
+            sql.query_as<ChatRow>(
+                "SELECT id, channel, task_id, agent, role, kind, body, evidence, created_at FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT 1",
+                [sql.text(ch)],
+            )?
+        } catch { e => fail db_err(e) }
+        let out = ChatMessage {}
+        for r in move rows {
+            out = ChatMessage {
+                id: r.id, channel: r.channel, task_id: r.task_id, agent: r.agent,
+                role: r.role, kind: r.kind, body: r.body, evidence: r.evidence, created_at: r.created_at,
+            }
+        }
+        out
+    }
+
+    fn list_chat(channel: str) -> Vec<ChatMessage> fails { CollabError } {
+        query_chat(channel)?
+    }
+
+    fn list_channels() -> Vec<str> fails { CollabError } {
+        query_channels()?
+    }
+
+    fn open_council(session: CouncilSession) -> CouncilSession fails { CollabError } {
+        if session.id.trim().is_empty() || session.topic.trim().is_empty() || session.seats.is_empty() {
+            fail CollabError.InvalidInput { message: "council requires id, topic, and at least one seat" }
+        }
+        let ts = now_rfc()
+        let q = if session.quorum <= 0 { 1 } else { session.quorum }
+        let mr = if session.max_rounds <= 0 { 3 } else { session.max_rounds }
+        let _ = try {
+            sql.exec(
+                """
+INSERT INTO council_sessions (
+    id, topic, options_json, seats_json, quorum, max_rounds, require_human,
+    linked_card, phase, status, outcome, decision_summary, action_items_json, created_at, sealed_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'blind', 'open', '', '', '[]', ?, '')
+""",
+                [
+                    sql.text(session.id.trim()),
+                    sql.text(session.topic.trim()),
+                    sql.text(std.json.encode<Vec<str>>(session.options)),
+                    sql.text(std.json.encode<Vec<str>>(session.seats)),
+                    sql.int(q),
+                    sql.int(mr),
+                    sql.int(if session.require_human { 1 } else { 0 }),
+                    sql.text(session.linked_card),
+                    sql.text(ts),
+                ],
+            )?
+        } catch { e => fail db_err(e) }
+        load_council(session.id.trim())?
+    }
+
+    fn get_council(id: str) -> CouncilSession fails { CollabError } {
+        load_council(id)?
+    }
+
+    fn list_councils() -> Vec<CouncilSession> fails { CollabError } {
+        query_councils()?
+    }
+
+    fn submit_council_entry(session_id: str, seat: str, round: i64, kind: str, target_seat: str, body: str, evidence: str) -> CouncilEntry fails { CollabError } {
+        let s = load_council(session_id)?
+        if s.status == "sealed" {
+            fail CollabError.Conflict { message: "Council ${s.id} is already sealed" }
+        }
+        if !s.seats.contains(seat) && seat != "human" {
+            fail CollabError.InvalidInput { message: "Seat '$seat' is not registered on council ${s.id}" }
+        }
+        if body.trim().is_empty() {
+            fail CollabError.InvalidInput { message: "Council entry body cannot be empty" }
+        }
+        let ts = now_rfc()
+        let _ = try {
+            sql.exec(
+                "INSERT INTO council_entries (session_id, seat, round, kind, target_seat, body, evidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(session_id), sql.text(seat), sql.int(round),
+                    sql.text(kind), sql.text(target_seat), sql.text(body), sql.text(evidence), sql.text(ts),
+                ],
+            )?
+        } catch { e => fail db_err(e) }
+
+        if s.phase == "blind" && round == 1 {
+            let sub_rows = try {
+                sql.query_as<SeatRow>(
+                    "SELECT DISTINCT seat FROM council_entries WHERE session_id = ? AND round = 1",
+                    [sql.text(session_id)],
+                )?
+            } catch { e => fail db_err(e) }
+            let submitted_count: u64 = 0
+            for sr in sub_rows {
+                if s.seats.contains(sr.seat) { submitted_count += 1 }
+            }
+            if submitted_count >= s.seats.len() {
+                let _ = try {
+                    sql.exec("UPDATE council_sessions SET phase = 'cross_exam' WHERE id = ?", [sql.text(session_id)])?
+                } catch { e => fail db_err(e) }
+            }
+        }
+        let latest = try {
+            sql.query_as<CouncilEntryRow>(
+                "SELECT id, session_id, seat, round, kind, target_seat, body, evidence, created_at FROM council_entries WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                [sql.text(session_id)],
+            )?
+        } catch { e => fail db_err(e) }
+        let out = CouncilEntry {}
+        for r in move latest {
+            out = CouncilEntry {
+                id: r.id, session_id: r.session_id, seat: r.seat, round: r.round, kind: r.kind,
+                target_seat: r.target_seat, body: r.body, evidence: r.evidence, created_at: r.created_at,
+            }
+        }
+        out
+    }
+
+    fn list_council_entries(session_id: str, viewer_seat: str) -> Vec<CouncilEntry> fails { CollabError } {
+        query_council_entries(session_id, viewer_seat)?
+    }
+
+    fn cast_council_vote(session_id: str, seat: str, option_choice: str, stance: str, reason: str) -> CouncilVote fails { CollabError } {
+        let s = load_council(session_id)?
+        if s.status == "sealed" {
+            fail CollabError.Conflict { message: "Council ${s.id} is already sealed" }
+        }
+        if (stance == "block" || stance == "reject") && reason.trim().is_empty() {
+            fail CollabError.InvalidInput { message: "A '$stance' vote requires concrete reason/evidence" }
+        }
+        let ts = now_rfc()
+        let _ = try {
+            sql.exec(
+                "INSERT OR REPLACE INTO council_votes (session_id, seat, option_choice, stance, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [sql.text(session_id), sql.text(seat), sql.text(option_choice), sql.text(stance), sql.text(reason), sql.text(ts)],
+            )?
+        } catch { e => fail db_err(e) }
+        CouncilVote { session_id: session_id.clone(), seat: seat.clone(), option_choice: option_choice.clone(), stance: stance.clone(), reason: reason.clone(), created_at: ts }
+    }
+
+    fn list_council_votes(session_id: str) -> Vec<CouncilVote> fails { CollabError } {
+        query_council_votes(session_id)?
+    }
+
+    fn seal_council(session_id: str, outcome: str, summary: str, action_items: Vec<str>) -> str fails { CollabError } {
+        let s = load_council(session_id)?
+        let votes = query_council_votes(session_id)?
+        if votes.len().to_i64() < s.quorum {
+            fail CollabError.Blocked { message: "Council ${s.id} has ${votes.len()} votes, needs quorum ${s.quorum}" }
+        }
+        if s.require_human {
+            let has_human = false
+            for v in votes {
+                if v.seat == "human" { has_human = true }
+            }
+            if !has_human {
+                fail CollabError.Blocked { message: "Council ${s.id} requires Human Chair signoff vote" }
+            }
+        }
+        let ts = now_rfc()
+        let _ = try {
+            sql.exec(
+                "UPDATE council_sessions SET status = 'sealed', phase = 'sealed', outcome = ?, decision_summary = ?, action_items_json = ?, sealed_at = ? WHERE id = ?",
+                [sql.text(outcome), sql.text(summary), sql.text(std.json.encode<Vec<str>>(action_items)), sql.text(ts), sql.text(session_id)],
+            )?
+        } catch { e => fail db_err(e) }
+        let sealed = load_council(session_id)?
+        let entries = query_council_entries(session_id, "chair")?
+        export_ruling_mdx(sealed, entries, votes)
+    }
+
+    fn record_memory(entry: MemoryEntry) -> MemoryEntry fails { CollabError } {
+        if entry.id.trim().is_empty() || entry.title.trim().is_empty() {
+            fail CollabError.InvalidInput { message: "memory entry requires id and title" }
+        }
+        let ts = now_rfc()
+        let existing = try {
+            sql.query_opt<MemoryRow>(
+                "SELECT id, kind, title, severity, confidence, agent, applies_to_json, tags_json, symbol_ref, body, verified_by, hits, status, updated_at FROM memory_entries WHERE id = ?",
+                [sql.text(entry.id.trim())],
+            )?
+        } catch { e => fail db_err(e) }
+        let next_hits = match existing {
+            .Some(prev) => prev.hits + 1
+            .None => if entry.hits <= 0 { 1 } else { entry.hits }
+        }
+        let _ = try {
+            sql.exec(
+                """
+INSERT OR REPLACE INTO memory_entries (
+    id, kind, title, severity, confidence, agent, applies_to_json, tags_json,
+    symbol_ref, body, verified_by, hits, status, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+                [
+                    sql.text(entry.id.trim()),
+                    sql.text(if entry.kind.is_empty() { "learning" } else { entry.kind.clone() }),
+                    sql.text(entry.title.trim()),
+                    sql.text(if entry.severity.is_empty() { "medium" } else { entry.severity.clone() }),
+                    sql.text(if entry.confidence.is_empty() { "high" } else { entry.confidence.clone() }),
+                    sql.text(entry.agent),
+                    sql.text(std.json.encode<Vec<str>>(entry.applies_to)),
+                    sql.text(std.json.encode<Vec<str>>(entry.tags)),
+                    sql.text(entry.symbol_ref),
+                    sql.text(entry.body),
+                    sql.text(entry.verified_by),
+                    sql.int(next_hits),
+                    sql.text(if entry.status.is_empty() { "active" } else { entry.status.clone() }),
+                    sql.text(ts),
+                ],
+            )?
+        } catch { e => fail db_err(e) }
+        let row_opt = try {
+            sql.query_opt<MemoryRow>(
+                "SELECT id, kind, title, severity, confidence, agent, applies_to_json, tags_json, symbol_ref, body, verified_by, hits, status, updated_at FROM memory_entries WHERE id = ?",
+                [sql.text(entry.id.trim())],
+            )?
+        } catch { e => fail db_err(e) }
+        let .Some(r) = row_opt else { fail CollabError.NotFound { id: entry.id.clone() } }
+        memory_from_row(move r)
+    }
+
+    fn list_memory(kind: str, status: str) -> Vec<MemoryEntry> fails { CollabError } {
+        query_memory(kind, status)?
+    }
+
+    fn scoped_context(task_id: str, files: Vec<str>, query: str) -> ContextBundle fails { CollabError } {
+        let task_opt: Option<KanbanCard> = .None
+        let scope_files = files.clone()
+        if !task_id.trim().is_empty() {
+            if (try load_task(task_id)) is .Ok(t) {
+                for f in t.files {
+                    if !scope_files.contains(f) { scope_files.push(f.clone()) }
+                }
+                task_opt = .Some(t)
+            }
+        }
+        let q_low = std.text.ascii_lower_str(query.trim())
+        let all_mem = query_memory("all", "active")?
+        let learnings: Vec<MemoryEntry> = []
+        let mistakes: Vec<MemoryEntry> = []
+        for m in move all_mem {
+            let matched = scope_files.is_empty() && q_low.is_empty()
+            if !matched {
+                for f in scope_files {
+                    for pat in m.applies_to {
+                        if marrow.mdx.glob_match(pat, f) || pat == f {
+                            matched = true
+                        }
+                    }
+                }
+            }
+            if !matched && !q_low.is_empty() {
+                let hay = std.text.ascii_lower_str("${m.title} ${m.body} ${std.text.join(m.tags.clone(), " ")}")
+                if hay.contains(q_low) { matched = true }
+            }
+            if matched {
+                if m.kind == "mistake" { mistakes.push(m) } else { learnings.push(m) }
+            }
+        }
+        let all_councils = query_councils()?
+        let rulings: Vec<CouncilSession> = []
+        for cs in move all_councils {
+            if cs.status != "sealed" { continue }
+            let relevant = q_low.is_empty() && task_id.is_empty()
+            if !task_id.is_empty() && cs.linked_card == task_id { relevant = true }
+            if !q_low.is_empty() {
+                let hay = std.text.ascii_lower_str("${cs.topic} ${cs.decision_summary}")
+                if hay.contains(q_low) { relevant = true }
+            }
+            if relevant { rulings.push(cs) }
+        }
+        let recent = if !task_id.is_empty() {
+            query_chat("handoffs")?
+        } else {
+            query_chat("general")?
+        }
+        ContextBundle { task: task_opt, learnings, mistakes, rulings, recent_messages: recent }
+    }
+
+    fn stats() -> CollabStats fails { CollabError } {
+        let tasks = query_tasks("all")?
+        let todo: u64 = 0
+        let wip: u64 = 0
+        let done: u64 = 0
+        let frozen: u64 = 0
+        for t in tasks {
+            if t.andon_frozen { frozen += 1 }
+            match t.column_id {
+                "todo" => { todo += 1 }
+                "in_progress" | "review" => { wip += 1 }
+                "done" => { done += 1 }
+                _ => {}
+            }
+        }
+        let councils = query_councils()?
+        let c_open: u64 = 0
+        let c_sealed: u64 = 0
+        for c in councils {
+            if c.status == "sealed" { c_sealed += 1 } else { c_open += 1 }
+        }
+        let mem = query_memory("all", "active")?
+        let lc: u64 = 0
+        let mc: u64 = 0
+        for m in mem {
+            if m.kind == "mistake" { mc += 1 } else { lc += 1 }
+        }
+        let channels = query_channels()?
+        let msg_total: u64 = 0
+        for ch in channels {
+            msg_total += query_chat(ch)?.len()
+        }
+        CollabStats {
+            total_tasks: tasks.len(),
+            todo_count: todo,
+            in_progress_count: wip,
+            done_count: done,
+            frozen_count: frozen,
+            message_count: msg_total,
+            council_open: c_open,
+            council_sealed: c_sealed,
+            learning_count: lc,
+            mistake_count: mc,
+        }
+    }
+}

@@ -8,6 +8,7 @@
 ![Tests](https://img.shields.io/badge/tests-14%20passed-2ecc71)
 ![Release Binary](https://img.shields.io/badge/binary-6.6%20MiB-d1bc8c)
 ![License](https://img.shields.io/badge/license-MIT-blue)
+[![BloodPkg](https://bloodpkg.org/badge/chargingtrex/marrow.svg)](https://bloodpkg.org/pkg/chargingtrex/marrow/)
 
 > **Description:** Pure-Blood Docusaurus-style MDX docs engine with opt-in Kanban, Chat Boards, blind-round Agent Council, scoped agent memory, and 5S/Toyota Production System (Andon, Poka-Yoke, 5 Whys RCA, Kaizen) add-ons.
 
